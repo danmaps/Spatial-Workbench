@@ -24,6 +24,8 @@ global.L = {
   Polygon: function Polygon() {},
 };
 
+// This suite issues more expression runs than the default per-minute budget.
+process.env.API_EXPRESSION_RATE_LIMIT_MAX = process.env.API_EXPRESSION_RATE_LIMIT_MAX || '100';
 const { app } = require('./server');
 
 function readExampleExpression() {

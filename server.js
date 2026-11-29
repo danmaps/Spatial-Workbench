@@ -48,6 +48,8 @@ const DEFAULT_TOOL_TIMEOUT_MS = 30000; // 30 s
 const DEFAULT_MAX_CONCURRENT_RUNS = 10;
 const DEFAULT_API_RUN_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const DEFAULT_API_RUN_RATE_LIMIT_MAX = 60;
+const DEFAULT_API_EXPRESSION_RATE_LIMIT_MAX = 10;
+const DEFAULT_EXPRESSION_TIMEOUT_MS = 60000; // 60 s for a whole expression run
 // Tool-specific parameter bounds
 const DEFAULT_MAX_RANDOM_POINTS = 10000;
 const DEFAULT_MAX_BUFFER_DISTANCE = 500; // in the requested units
@@ -121,8 +123,24 @@ const apiRunLimiter = rateLimit
   })
   : (req, res, next) => next();
 
-app.use(['/api/run', '/api/expressions/run'], (req, res, next) => (
+app.use('/api/run', (req, res, next) => (
   req.method === 'POST' ? apiRunLimiter(req, res, next) : next()
+));
+
+// Expression runs execute up to DEFAULT_MAX_STEPS tools per request, so they get
+// a separate, stricter request budget instead of sharing the /api/run counter.
+const apiExpressionLimiter = rateLimit
+  ? rateLimit({
+    windowMs: getEnvInt('API_RUN_RATE_LIMIT_WINDOW_MS', DEFAULT_API_RUN_RATE_LIMIT_WINDOW_MS),
+    max: getEnvInt('API_EXPRESSION_RATE_LIMIT_MAX', DEFAULT_API_EXPRESSION_RATE_LIMIT_MAX),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { ok: false, error: 'Too many spatial expression requests — try again shortly.', code: 'RATE_LIMIT' },
+  })
+  : (req, res, next) => next();
+
+app.use('/api/expressions/run', (req, res, next) => (
+  req.method === 'POST' ? apiExpressionLimiter(req, res, next) : next()
 ));
 
 app.use(express.json({ limit: maxRequestBytes }));
@@ -577,6 +595,7 @@ app.get('/api/state', (_req, res) => {
       maxBufferDistance: getEnvInt('MAX_BUFFER_DISTANCE', DEFAULT_MAX_BUFFER_DISTANCE),
       maxExpressionSteps: DEFAULT_MAX_EXPRESSION_STEPS,
       maxExpressionBytes: DEFAULT_MAX_EXPRESSION_BYTES,
+      expressionTimeoutMs: getEnvInt('EXPRESSION_TIMEOUT_MS', DEFAULT_EXPRESSION_TIMEOUT_MS),
     },
     limitConfiguration: {
       // Read per request, so changes take effect without a restart.
@@ -588,12 +607,14 @@ app.get('/api/state', (_req, res) => {
         'MAX_CONCURRENT_RUNS',
         'MAX_RANDOM_POINTS',
         'MAX_BUFFER_DISTANCE',
+        'EXPRESSION_TIMEOUT_MS',
       ],
       // Bound to middleware constructed at startup; a restart is required.
       startupOnly: [
         'MAX_REQUEST_BYTES',
         'API_RUN_RATE_LIMIT_MAX',
         'API_RUN_RATE_LIMIT_WINDOW_MS',
+        'API_EXPRESSION_RATE_LIMIT_MAX',
       ],
     },
     execution: {
@@ -763,7 +784,7 @@ app.get('/api/run', (_req, res) => {
   });
 });
 
-async function executeHeadlessRun(body, ownerId) {
+async function executeHeadlessRun(body, ownerId, options = {}) {
   try {
     // -----------------------------------------------------------------------
     // Workload guardrails
@@ -771,7 +792,10 @@ async function executeHeadlessRun(body, ownerId) {
     const maxLayers = getEnvInt('MAX_LAYERS', DEFAULT_MAX_LAYERS);
     const maxFeatures = getEnvInt('MAX_FEATURES', DEFAULT_MAX_FEATURES);
     const maxVertices = getEnvInt('MAX_VERTICES', DEFAULT_MAX_VERTICES);
-    const toolTimeoutMs = getEnvInt('TOOL_TIMEOUT_MS', DEFAULT_TOOL_TIMEOUT_MS);
+    const configuredToolTimeoutMs = getEnvInt('TOOL_TIMEOUT_MS', DEFAULT_TOOL_TIMEOUT_MS);
+    const toolTimeoutMs = options.maxTimeoutMs > 0
+      ? (configuredToolTimeoutMs > 0 ? Math.min(configuredToolTimeoutMs, options.maxTimeoutMs) : options.maxTimeoutMs)
+      : configuredToolTimeoutMs;
     const maxConcurrentRuns = getEnvInt('MAX_CONCURRENT_RUNS', DEFAULT_MAX_CONCURRENT_RUNS);
 
     if (getActiveWorkerCount() >= maxConcurrentRuns) {
@@ -1002,12 +1026,14 @@ app.get('/api/expressions/run', (_req, res) => {
     limits: {
       maxSteps: DEFAULT_MAX_EXPRESSION_STEPS,
       maxBytes: DEFAULT_MAX_EXPRESSION_BYTES,
+      expressionTimeoutMs: getEnvInt('EXPRESSION_TIMEOUT_MS', DEFAULT_EXPRESSION_TIMEOUT_MS),
     },
     supportedTools: getHeadlessToolCatalog().map((tool) => tool.key),
     notes: [
       'Runs a swb.spatial-expression.v1 document in one request; each step executes through the same worker-isolated guardrails as POST /api/run.',
       'Step params may reference completed steps with { "$ref": "<stepId>.<path>" }, e.g. { "$ref": "points.state.added[0].id" }.',
       'State layers may use dataset:// handles; produced layers are returned as dataset handles and resolved again for later steps.',
+      'The whole expression shares an EXPRESSION_TIMEOUT_MS budget; each step is also capped by TOOL_TIMEOUT_MS.',
       'Execution stops at the first failing step. Tool validation failures return HTTP 200 with ok: false; guardrail failures return the step status code.',
     ],
     requestShape: {
@@ -1062,15 +1088,27 @@ app.post('/api/expressions/run', async (req, res) => {
     });
   }
 
+  const expressionTimeoutMs = getEnvInt('EXPRESSION_TIMEOUT_MS', DEFAULT_EXPRESSION_TIMEOUT_MS);
   const startedAt = new Date();
+  const deadline = expressionTimeoutMs > 0 ? startedAt.getTime() + expressionTimeoutMs : Infinity;
   try {
     const result = await runExpression(expression, async ({ tool, params, state }) => {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return {
+          ok: false,
+          statusCode: 503,
+          error: `Expression exceeded the maximum total execution time of ${expressionTimeoutMs} ms.`,
+          code: 'EXPRESSION_TIMEOUT',
+          limit: expressionTimeoutMs,
+        };
+      }
       const { statusCode, payload } = await executeHeadlessRun({
         tool,
         params,
         state,
         ...(body.datasetTtlMs !== undefined ? { datasetTtlMs: body.datasetTtlMs } : {}),
-      }, ownerId);
+      }, ownerId, { maxTimeoutMs: Number.isFinite(remainingMs) ? remainingMs : undefined });
       return {
         ...payload,
         ok: statusCode < 400 && payload.ok !== false,
@@ -1361,6 +1399,8 @@ module.exports = {
   DEFAULT_MAX_CONCURRENT_RUNS,
   DEFAULT_MAX_RANDOM_POINTS,
   DEFAULT_MAX_BUFFER_DISTANCE,
+  DEFAULT_EXPRESSION_TIMEOUT_MS,
+  DEFAULT_API_EXPRESSION_RATE_LIMIT_MAX,
   DEFAULT_AI_TIMEOUT_MS,
   DEFAULT_AI_MAX_RETRIES,
 };

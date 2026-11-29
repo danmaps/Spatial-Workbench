@@ -34,6 +34,9 @@ not resumable and should be run locally instead.
 | Tool execution | 30 s | `TOOL_TIMEOUT_MS` | `EXECUTION_TIMEOUT` 503 |
 | Concurrent runs | 10 | `MAX_CONCURRENT_RUNS` | `CONCURRENCY_LIMIT` 503 |
 | Rate (per minute) | 60 | `API_RUN_RATE_LIMIT_MAX` | `RATE_LIMIT` 429 |
+| Expression steps / size | 20 steps / 256 KiB | — | `INVALID_EXPRESSION` 400 |
+| Expression total time | 60 s | `EXPRESSION_TIMEOUT_MS` | `EXPRESSION_TIMEOUT` 503 |
+| Expression rate (per minute) | 10 | `API_EXPRESSION_RATE_LIMIT_MAX` | `RATE_LIMIT` 429 |
 | `RandomPointsTool` → `Points Count` | 10 000 | `MAX_RANDOM_POINTS` | `PARAM_LIMIT` 422 |
 | `BufferTool` → `Distance` | 500 (requested units) | `MAX_BUFFER_DISTANCE` | `PARAM_LIMIT` 422 |
 
@@ -64,9 +67,10 @@ is which under `limitConfiguration`:
 
 - **Dynamic** (re-read per request): `MAX_LAYERS`, `MAX_FEATURES`,
   `MAX_VERTICES`, `TOOL_TIMEOUT_MS`, `MAX_CONCURRENT_RUNS`, `MAX_RANDOM_POINTS`,
-  `MAX_BUFFER_DISTANCE`.
+  `MAX_BUFFER_DISTANCE`, `EXPRESSION_TIMEOUT_MS`.
 - **Startup-only** (bound to middleware constructed at boot):
-  `MAX_REQUEST_BYTES`, `API_RUN_RATE_LIMIT_MAX`, `API_RUN_RATE_LIMIT_WINDOW_MS`.
+  `MAX_REQUEST_BYTES`, `API_RUN_RATE_LIMIT_MAX`, `API_RUN_RATE_LIMIT_WINDOW_MS`,
+  `API_EXPRESSION_RATE_LIMIT_MAX`.
 
 `GET /api/state` also reports the effective values in `workloadLimits` and the
 current worker count in `execution.activeRuns`.
@@ -115,7 +119,10 @@ carefully: each concurrent run is a real thread with its own memory.
 - The rate limiter runs before request parsing/validation for `POST /api/run`
   and `POST /api/expressions/run`, so rejected callers do not consume execution
   capacity. Expression runs apply every `POST /api/run` limit per step, plus a
-  20-step / 256 KiB cap on the expression document.
+  20-step / 256 KiB cap on the expression document, a separate (stricter)
+  `API_EXPRESSION_RATE_LIMIT_MAX` request budget, and an `EXPRESSION_TIMEOUT_MS`
+  deadline for the whole chain (each step's worker timeout is the smaller of
+  `TOOL_TIMEOUT_MS` and the remaining expression budget).
 - If the app runs behind a proxy or CDN, configure Express `trust proxy` for the
   actual deployment so rate limiting keys on the real client IP rather than the
   proxy's.

@@ -234,6 +234,7 @@ document in a single request instead of one `POST /api/run` round trip per step.
 - Steps run sequentially through `runExpression()`. Each step goes through the same path as `POST /api/run`: layer/feature/vertex limits, tool parameter bounds, concurrency limit, and a worker thread terminated after `TOOL_TIMEOUT_MS`.
 - `$ref` values resolve against completed steps only (for example `{ "$ref": "buffer.state.added[0].id" }`).
 - `dataset://` handles work across steps: when the initial state uses `datasetRef` layers, each step's output layers are registered as new handles and resolved again for the next step, so GeoJSON is not re-sent. The `x-workbench-owner` header applies to every step.
+- The whole chain shares an `EXPRESSION_TIMEOUT_MS` budget (default 60 s); each step's worker timeout is the smaller of `TOOL_TIMEOUT_MS` and the remaining budget. Exhausting it fails the next step with `503` `EXPRESSION_TIMEOUT`. Expression requests use their own rate limit (`API_EXPRESSION_RATE_LIMIT_MAX`, default 10 per window). See [`hosted-workload-envelope.md`](hosted-workload-envelope.md).
 - Execution stops at the first failing step. A tool validation failure returns HTTP `200` with `ok: false`; a guardrail or dataset failure returns that step's status code (for example `422` `PARAM_LIMIT` or `403`). Both include `failedStep`, `error`, and `code` when available.
 
 Response shape:

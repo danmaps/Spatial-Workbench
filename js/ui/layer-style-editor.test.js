@@ -1,4 +1,10 @@
-const { getStyleFields, createStyleLegend, openLayerStyleEditor } = require('./layer-style-editor');
+const {
+  COLOR_PRESETS,
+  parseColorInput,
+  getStyleFields,
+  createStyleLegend,
+  openLayerStyleEditor,
+} = require('./layer-style-editor');
 
 const geojson = {
   type: 'FeatureCollection',
@@ -126,4 +132,49 @@ test('shows state validation errors without closing or refreshing', () => {
   expect(dialog.querySelector('[role=alert]').textContent).toBe('Invalid style');
   expect(dialog.isConnected).toBe(true);
   expect(onChange).not.toHaveBeenCalled();
+});
+
+test('parses #hex, #RGB, rgb(), and rgba() color strings and rejects invalid input (#175)', () => {
+  expect(parseColorInput('#38BDF8')).toEqual({ hex: '#38bdf8', alpha: null });
+  expect(parseColorInput('#0f8')).toEqual({ hex: '#00ff88', alpha: null });
+  expect(parseColorInput('rgb(245, 158, 11)')).toEqual({ hex: '#f59e0b', alpha: null });
+  expect(parseColorInput('rgba(236, 72, 153, 0.35)')).toEqual({ hex: '#ec4899', alpha: 0.35 });
+  expect(parseColorInput('not-a-color')).toBeNull();
+  expect(parseColorInput('rgba(300, 0, 0, 0.5)')).toBeNull();
+  expect(parseColorInput('rgba(10, 20, 30, 1.5)')).toBeNull();
+});
+
+test('supports preset swatch clicks, pasted rgba() syncing opacity, and rejects invalid pasted colors (#175)', () => {
+  const { dialog, layer, state } = setupEditor();
+
+  // Click a preset swatch for fillColor
+  const fillSwatch = dialog.querySelector(`[aria-label="fillColor presets"] [data-color="${COLOR_PRESETS[0]}"]`);
+  expect(fillSwatch).not.toBeNull();
+  fillSwatch.click();
+  expect(dialog.querySelector('[name=fillColor]').value).toBe(COLOR_PRESETS[0]);
+  expect(fillSwatch.classList.contains('is-active')).toBe(true);
+
+  // Paste rgba() into stroke color and verify hex + opacity sync
+  const strokeInput = dialog.querySelector('[name=color]');
+  strokeInput.value = 'rgba(245, 158, 11, 0.4)';
+  strokeInput.dispatchEvent(new Event('change'));
+  expect(strokeInput.value).toBe('#f59e0b');
+  expect(dialog.querySelector('[name=opacity]').value).toBe('0.4');
+
+  // Invalid color blocks submission with alert
+  dialog.querySelector('[name=fillColor]').value = 'nope';
+  dialog.querySelector('form').dispatchEvent(new Event('submit', { cancelable: true }));
+  expect(state.setLayerSymbology).not.toHaveBeenCalled();
+  expect(dialog.querySelector('[role=alert]').textContent).toMatch(/hex|rgba/i);
+
+  // Valid pasted #RGB submits normalized #RRGGBB
+  dialog.querySelector('[name=fillColor]').value = '#0f8';
+  dialog.querySelector('form').dispatchEvent(new Event('submit', { cancelable: true }));
+  expect(state.setLayerSymbology).toHaveBeenCalledWith(layer, expect.objectContaining({
+    paint: expect.objectContaining({
+      fillColor: '#00ff88',
+      color: '#f59e0b',
+      opacity: 0.4,
+    }),
+  }));
 });

@@ -1450,3 +1450,89 @@ input[type="number"]:focus, input[type="text"]:focus, select:focus {
     font-size: 11px;
     color: var(--text-secondary);
 }
+
+/* Layer Style Editor preset swatch + hex/rgba color chooser (#175) */
+.layer-style-color-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.layer-style-color-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.layer-style-color-preview {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    flex-shrink: 0;
+}
+
+.layer-style-color-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-color);
+    background: var(--primary-bg);
+    color: var(--text-primary);
+}
+
+.layer-style-native-color {
+    width: 28px;
+    height: 28px;
+    padding: 2px;
+    border-radius: 6px;
+    border: 1px solid var(--border-color);
+    background: transparent;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.layer-style-swatch-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 6px;
+}
+
+.layer-style-color-swatch {
+    width: 100%;
+    height: 22px;
+    min-height: 22px;
+    padding: 0;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    cursor: pointer;
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.layer-style-color-swatch:hover,
+.layer-style-color-swatch:focus-visible {
+    transform: scale(1.06);
+    outline: none;
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.45);
+}
+
+.layer-style-color-swatch.is-active {
+    box-shadow: 0 0 0 2px var(--secondary-bg), 0 0 0 4px #7dd3fc;
+}
+
+/* Share link status toast (#179) */
+.toc-footer-button {
+    background: transparent;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+}
+
+.toc-share-status {
+    font-size: 11px;
+    color: #34d399;
+    margin-left: auto;
+}

@@ -19,6 +19,7 @@ const { createStyleLegend, openLayerStyleEditor, closeLayerStyleEditor } = requi
 const { createDrawStyleGuard } = require('./ui/draw-style-guard');
 const { createClearFeatureSelectionButton } = require('./ui/clear-feature-selection');
 const { createHistoryStack, shouldHandleUndoRedoShortcut } = require('./ui/history-stack');
+const { buildShareUrl, decodeWorkspaceShareHash } = require('./ui/workspace-share');
 const {
     getComparisonSummaryMeta,
     getGroupSummaryMeta,
@@ -143,6 +144,83 @@ function performRedo() {
     const snapshot = workspaceHistory.redo();
     if (!snapshot) return false;
     return applyHistorySnapshot(snapshot);
+}
+
+let shareStatusTimer = null;
+function setShareStatusMessage(message, durationMs = 2600) {
+    const statusEl = document.getElementById('shareWorkspaceStatus');
+    if (!statusEl) return;
+    statusEl.textContent = message || '';
+    if (shareStatusTimer) clearTimeout(shareStatusTimer);
+    if (message && durationMs > 0) {
+        shareStatusTimer = setTimeout(() => {
+            statusEl.textContent = '';
+        }, durationMs);
+    }
+}
+
+async function shareCurrentWorkspace() {
+    if (typeof state.captureWorkspaceSnapshot !== 'function') return null;
+    const center = map && typeof map.getCenter === 'function' ? map.getCenter() : null;
+    const zoom = map && typeof map.getZoom === 'function' ? map.getZoom() : null;
+    const prefs = getWorkspacePreferences();
+    const viewport = center && Number.isFinite(zoom)
+        ? { lat: center.lat, lng: center.lng, zoom, basemap: prefs.basemap }
+        : null;
+
+    const result = buildShareUrl({
+        baseUrl: typeof window !== 'undefined' && window.location ? window.location.href : '',
+        viewport,
+        snapshot: state.captureWorkspaceSnapshot(),
+    });
+
+    if (!result.ok) {
+        setShareStatusMessage('Too large for URL — use Export', 3500);
+        return result;
+    }
+
+    try {
+        if (typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function') {
+            window.history.replaceState(null, '', result.url);
+        }
+    } catch (_) {}
+
+    try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(result.url);
+            setShareStatusMessage('Link copied!');
+            return result;
+        }
+    } catch (_) {}
+
+    setShareStatusMessage('URL updated');
+    return result;
+}
+
+function hydrateWorkspaceFromHash() {
+    if (typeof window === 'undefined' || !window.location || !window.location.hash) return false;
+    const decoded = decodeWorkspaceShareHash(window.location.hash);
+    if (!decoded) return false;
+
+    if (decoded.viewport?.basemap) {
+        addCartoBasemap(runtimeCartoKey, decoded.viewport.basemap);
+    }
+    if (
+        decoded.viewport &&
+        map &&
+        typeof map.setView === 'function' &&
+        Number.isFinite(decoded.viewport.lat) &&
+        Number.isFinite(decoded.viewport.lng)
+    ) {
+        map.setView([decoded.viewport.lat, decoded.viewport.lng], decoded.viewport.zoom || 7);
+    }
+
+    if (decoded.snapshot) {
+        applyHistorySnapshot(decoded.snapshot);
+        workspaceHistory.clear(state.captureWorkspaceSnapshot());
+        syncHistoryButtons();
+    }
+    return true;
 }
 
 function getLayerHistorySummary(layer) {
@@ -1760,6 +1838,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     syncHistoryButtons();
 
+    const shareWorkspaceButton = document.getElementById('shareWorkspaceButton');
+    if (shareWorkspaceButton) {
+        shareWorkspaceButton.addEventListener('click', () => shareCurrentWorkspace());
+    }
+
     Array.from(document.querySelectorAll('[data-map-interaction-mode]')).forEach((button) => {
         button.addEventListener('click', () => {
             setActiveMapInteractionMode(button.dataset.mapInteractionMode);
@@ -1865,7 +1948,9 @@ document.addEventListener('keydown', (event) => {
 });
 
 document.addEventListener('DOMContentLoaded', () => {
-    updateDataContent();
+    if (!hydrateWorkspaceFromHash()) {
+        updateDataContent();
+    }
 });
 
 // Export these before any requires to avoid circular dependencies

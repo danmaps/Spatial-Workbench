@@ -12,6 +12,7 @@ The design is intentionally thin:
 - MCP `get_runtime_info` wraps `GET /api/state`
 - MCP `inspect_state` summarizes caller-owned serialized state without mutating it
 - MCP `run_tool` wraps `POST /api/run`
+- MCP `run_spatial_expression` wraps `POST /api/expressions/run`
 - returned `state` stays opaque and serializable
 - returned `execution` stays the agent-readable audit trail
 
@@ -73,6 +74,26 @@ Returns the raw tool result shape from `POST /api/run`, including:
 - `execution`
 - `error` / `details` for HTTP failures
 
+### `run_spatial_expression`
+
+Accepts:
+
+- `expression` — a `swb.spatial-expression.v1` document (`version`, initial `state`, ordered `steps`)
+- `datasetTtlMs` (optional) — TTL for dataset handles produced in dataset-handle mode
+
+Forwards to `POST /api/expressions/run` and returns its response, including:
+
+- `ok`, `failedStep`, `error`, `code`
+- `steps` — per-step receipts (`status`, `output`, `spatial`, `execution`, `added`, `removed`)
+- `state` — the final state after the last completed step
+- `execution` — overall timing and step counts
+- `statusCode` — the HTTP status from the headless API
+
+Each step runs under the same guardrails as `run_tool`. Params can reference
+completed steps with `{ "$ref": "<stepId>.state.added[0].id" }`, and
+`dataset://` handles in the initial state are resolved across steps. The MCP
+result is flagged `isError` when the run fails or the API returns HTTP `>= 400`.
+
 ### `get_runtime_info`
 
 Returns runtime metadata from `GET /api/state`, including supported tool keys,
@@ -94,6 +115,7 @@ This first pass is deliberately narrow. It proves that MCP clients can:
 3. inspect returned layer/selection state between operations
 4. run the canonical `RandomPointsTool -> BufferTool -> ExportTool` chain
 5. feed returned `state` verbatim into the next call
+6. run an already-decided multi-step chain in one call with `run_spatial_expression`
 
 It does **not** yet try to solve:
 

@@ -26,6 +26,10 @@ global.L = {
 
 const { app } = require('./server');
 
+function readExampleExpression() {
+  return JSON.parse(fs.readFileSync(path.join(__dirname, 'examples/random-points-buffer-export.swx.json'), 'utf8'));
+}
+
 function requestJson(baseUrl, path, options = {}) {
   const url = new URL(path, baseUrl);
   const body = options.body ? JSON.stringify(options.body) : null;
@@ -1319,5 +1323,164 @@ describe('/api/run', () => {
         }),
       }),
     }));
+  });
+
+  test('POST /api/expressions/run executes a RandomPointsTool -> BufferTool -> ExportTool chain in one request', async () => {
+    const expression = readExampleExpression();
+    const response = await requestJson(baseUrl, '/api/expressions/run', {
+      method: 'POST',
+      body: { expression },
+    });
+    const data = response.json();
+
+    expect(response.status).toBe(200);
+    expect(data.ok).toBe(true);
+    expect(data.schema).toBe('swb.spatial-expression.v1');
+    expect(data.steps.map((step) => [step.id, step.tool, step.ok])).toEqual([
+      ['points', 'RandomPointsTool', true],
+      ['buffer', 'BufferTool', true],
+      ['export', 'ExportTool', true],
+    ]);
+    data.steps.forEach((step) => {
+      expect(step.statusCode).toBe(200);
+      expect(step.execution).toEqual(expect.objectContaining({ durationMs: expect.any(Number) }));
+      expect(step.state).toBeUndefined();
+    });
+    const pointsLayerId = data.steps[0].added[0].id;
+    const bufferLayerId = data.steps[1].added[0].id;
+    expect(data.steps[1].execution.inputLayerIds).toEqual([pointsLayerId]);
+    expect(data.steps[2].execution.inputLayerIds).toEqual([bufferLayerId]);
+    const exported = JSON.parse(data.steps[2].output.download.data);
+    expect(exported.features).toHaveLength(5);
+    expect(data.state.layers.map((layer) => layer.id)).toEqual(expect.arrayContaining([pointsLayerId, bufferLayerId]));
+    expect(data.execution).toEqual(expect.objectContaining({ stepCount: 3, completedSteps: 3, durationMs: expect.any(Number) }));
+  });
+
+  test('POST /api/expressions/run resolves dataset:// handles across steps', async () => {
+    const ownerHeaders = { 'x-workbench-owner': 'expression-owner' };
+    const registerResponse = await requestJson(baseUrl, '/api/datasets', {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: { name: 'Expression source', geojson: sourcePointsGeojson },
+    });
+    const sourceDatasetRef = registerResponse.json().dataset.datasetRef;
+
+    const response = await requestJson(baseUrl, '/api/expressions/run', {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: {
+        expression: {
+          version: 1,
+          state: { layers: [{ id: 'source-layer', datasetRef: sourceDatasetRef }] },
+          steps: [
+            { id: 'buffer', tool: 'BufferTool', params: { 'Input Layer': 'source-layer', Distance: 1, Units: 'kilometers' } },
+            { id: 'export', tool: 'ExportTool', params: { Layer: { $ref: 'buffer.state.added[0].id' }, Format: 'GeoJSON' } },
+          ],
+        },
+      },
+    });
+    const data = response.json();
+
+    expect(response.status).toBe(200);
+    expect(data.ok).toBe(true);
+    const [bufferStep, exportStep] = data.steps;
+    expect(bufferStep.execution.datasetHandles.read).toEqual([sourceDatasetRef]);
+    const producedRef = bufferStep.execution.datasetHandles.produced[0].datasetRef;
+    expect(producedRef).toMatch(/^dataset:\/\//);
+    expect(exportStep.execution.datasetHandles.read).toEqual([producedRef]);
+    expect(JSON.parse(exportStep.output.download.data).features).toHaveLength(sourcePointsGeojson.features.length);
+    data.state.layers.forEach((layer) => {
+      expect(layer.geojson).toBeUndefined();
+      expect(layer.datasetRef).toMatch(/^dataset:\/\//);
+    });
+
+    const otherOwnerResponse = await requestJson(baseUrl, '/api/expressions/run', {
+      method: 'POST',
+      headers: { 'x-workbench-owner': 'expression-intruder' },
+      body: {
+        expression: {
+          version: 1,
+          state: { layers: [{ id: 'source-layer', datasetRef: sourceDatasetRef }] },
+          steps: [{ id: 'buffer', tool: 'BufferTool', params: { 'Input Layer': 'source-layer', Distance: 1, Units: 'kilometers' } }],
+        },
+      },
+    });
+    const otherOwnerData = otherOwnerResponse.json();
+    expect(otherOwnerResponse.status).toBe(403);
+    expect(otherOwnerData).toEqual(expect.objectContaining({ ok: false, failedStep: 'buffer' }));
+  });
+
+  test('POST /api/expressions/run rejects invalid expressions and unsupported tools before execution', async () => {
+    const missing = await requestJson(baseUrl, '/api/expressions/run', { method: 'POST', body: {} });
+    expect(missing.status).toBe(400);
+    expect(missing.json()).toEqual(expect.objectContaining({ ok: false, code: 'INVALID_EXPRESSION' }));
+
+    const tooManySteps = await requestJson(baseUrl, '/api/expressions/run', {
+      method: 'POST',
+      body: {
+        expression: {
+          version: 1,
+          state: {},
+          steps: Array.from({ length: 21 }, (_, index) => ({ id: `s${index}`, tool: 'ExportTool', params: {} })),
+        },
+      },
+    });
+    expect(tooManySteps.status).toBe(400);
+    expect(tooManySteps.json()).toEqual(expect.objectContaining({ code: 'INVALID_EXPRESSION', error: expect.stringMatching(/maximum of 20 steps/) }));
+
+    const unsupported = await requestJson(baseUrl, '/api/expressions/run', {
+      method: 'POST',
+      body: { expression: { version: 1, state: {}, steps: [{ id: 'nope', tool: 'NotATool', params: {} }] } },
+    });
+    expect(unsupported.status).toBe(400);
+    expect(unsupported.json()).toEqual(expect.objectContaining({ code: 'UNSUPPORTED_TOOL', step: 'nope', tool: 'NotATool' }));
+
+    const forwardRef = await requestJson(baseUrl, '/api/expressions/run', {
+      method: 'POST',
+      body: {
+        expression: {
+          version: 1,
+          state: { bbox: [-118.5, 33.5, -118.2, 33.8] },
+          steps: [{ id: 'buffer', tool: 'BufferTool', params: { 'Input Layer': { $ref: 'later.state.added[0].id' }, Distance: 1 } }],
+        },
+      },
+    });
+    expect(forwardRef.status).toBe(400);
+    expect(forwardRef.json()).toEqual(expect.objectContaining({ ok: false, code: 'INVALID_EXPRESSION' }));
+  });
+
+  test('POST /api/expressions/run applies /api/run guardrails per step and stops at the first failure', async () => {
+    const expression = readExampleExpression();
+    expression.steps[1].params.Distance = 100000;
+    const response = await requestJson(baseUrl, '/api/expressions/run', {
+      method: 'POST',
+      body: { expression },
+    });
+    const data = response.json();
+
+    expect(response.status).toBe(422);
+    expect(data).toEqual(expect.objectContaining({ ok: false, failedStep: 'buffer', code: 'PARAM_LIMIT' }));
+    expect(data.steps.map((step) => [step.id, step.ok])).toEqual([['points', true], ['buffer', false]]);
+    expect(data.steps[1]).toEqual(expect.objectContaining({ statusCode: 422, param: 'Distance' }));
+    expect(data.execution).toEqual(expect.objectContaining({ stepCount: 3, completedSteps: 1 }));
+    expect(data.state.layers).toHaveLength(1);
+  });
+
+  test('POST /api/expressions/run reports tool validation failures with HTTP 200 and ok: false', async () => {
+    const response = await requestJson(baseUrl, '/api/expressions/run', {
+      method: 'POST',
+      body: {
+        expression: {
+          version: 1,
+          state: { layers: [] },
+          steps: [{ id: 'export', tool: 'ExportTool', params: { Layer: 'missing-layer', Format: 'GeoJSON' } }],
+        },
+      },
+    });
+    const data = response.json();
+
+    expect(response.status).toBe(200);
+    expect(data).toEqual(expect.objectContaining({ ok: false, failedStep: 'export' }));
+    expect(data.steps[0]).toEqual(expect.objectContaining({ ok: false, statusCode: 200 }));
   });
 });

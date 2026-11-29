@@ -112,8 +112,10 @@ carefully: each concurrent run is a real thread with its own memory.
 
 ## Deployment notes
 
-- The rate limiter runs before request parsing/validation for `POST /api/run`,
-  so rejected callers do not consume execution capacity.
+- The rate limiter runs before request parsing/validation for `POST /api/run`
+  and `POST /api/expressions/run`, so rejected callers do not consume execution
+  capacity. Expression runs apply every `POST /api/run` limit per step, plus a
+  20-step / 256 KiB cap on the expression document.
 - If the app runs behind a proxy or CDN, configure Express `trust proxy` for the
   actual deployment so rate limiting keys on the real client IP rather than the
   proxy's.

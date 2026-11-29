@@ -22,7 +22,9 @@ References are resolved only against completed steps. Missing, forward, or ambig
 
 The runner enforces a maximum of 20 steps and 256 KiB per expression by default. It validates the advertised headless tool catalog before making tool calls.
 
-This is deliberately not a workflow language: no loops, conditionals, parallelism, dynamic discovery, arbitrary code, or agent reasoning traces. MCP can expose this capability later as a thin transport adapter.
+The same expression can be executed server-side in one request with `POST /api/expressions/run` (body: `{ "expression": { ... } }`) or through the MCP `run_spatial_expression` tool. Each step runs under the `POST /api/run` guardrails, `dataset://` handles are resolved across steps, and the response contains per-step receipts plus the final state. See [`headless-api.md`](headless-api.md#expression-runs).
+
+This is deliberately not a workflow language: no loops, conditionals, parallelism, dynamic discovery, arbitrary code, or agent reasoning traces.
 
 ## Background
 

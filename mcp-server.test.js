@@ -1,5 +1,6 @@
 /** @jest-environment node */
 
+const fs = require('fs');
 const path = require('path');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
@@ -57,6 +58,7 @@ describe('Spatial Workbench MCP server', () => {
       'get_runtime_info',
       'inspect_state',
       'run_tool',
+      'run_spatial_expression',
     ]));
   });
 
@@ -188,5 +190,44 @@ describe('Spatial Workbench MCP server', () => {
     expect(exportPayload.ok).toBe(true);
     expect(exportPayload.execution.inputLayerIds).toEqual([bufferedLayerId]);
     expect(exportPayload.output.download.data).toContain('"FeatureCollection"');
+  });
+
+  test('runs a multi-step spatial expression in one call through run_spatial_expression', async () => {
+    const expression = JSON.parse(fs.readFileSync(path.join(__dirname, 'examples/random-points-buffer-export.swx.json'), 'utf8'));
+    const result = await client.request(
+      {
+        method: 'tools/call',
+        params: {
+          name: 'run_spatial_expression',
+          arguments: { expression },
+        },
+      },
+      CallToolResultSchema
+    );
+
+    expect(result.isError).toBeFalsy();
+    const payload = result.structuredContent;
+    expect(payload.ok).toBe(true);
+    expect(payload.statusCode).toBe(200);
+    expect(payload.steps.map((step) => step.id)).toEqual(['points', 'buffer', 'export']);
+    const bufferedLayerId = payload.steps[1].added[0].id;
+    expect(payload.steps[2].execution.inputLayerIds).toEqual([bufferedLayerId]);
+    expect(payload.steps[2].output.download.data).toContain('"FeatureCollection"');
+    expect(payload.state.layers.map((layer) => layer.id)).toContain(bufferedLayerId);
+
+    const failure = await client.request(
+      {
+        method: 'tools/call',
+        params: {
+          name: 'run_spatial_expression',
+          arguments: {
+            expression: { version: 1, state: {}, steps: [{ id: 'nope', tool: 'NotATool', params: {} }] },
+          },
+        },
+      },
+      CallToolResultSchema
+    );
+    expect(failure.isError).toBe(true);
+    expect(failure.structuredContent).toEqual(expect.objectContaining({ ok: false, statusCode: 400, code: 'UNSUPPORTED_TOOL' }));
   });
 });

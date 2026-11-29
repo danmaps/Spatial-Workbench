@@ -14,6 +14,8 @@ returned `state` into the next request.
 - `GET /api/state` → inspect the current server runtime state: session model, headless-safe tool keys, and spatial metadata.
 - `GET /api/run` returns discovery metadata for callable tools.
 - `POST /api/run` executes a tool against request-scoped state.
+- `GET /api/expressions/run` returns discovery metadata for multi-step expression execution.
+- `POST /api/expressions/run` executes a `swb.spatial-expression.v1` tool chain in one request (see [Expression Runs](#expression-runs)).
 - `POST /api/datasets` registers GeoJSON and returns a dataset handle.
 - `GET /api/datasets/:id` returns metadata and optional materialized GeoJSON (`?includeData=true`).
 - `DELETE /api/datasets/:id` removes a dataset handle.
@@ -209,6 +211,67 @@ For feature-collection tools, the updated FeatureCollection is returned in top-l
 `execution` is the API-level receipt used by the demo client and tests. It keeps the runtime inspectable without forcing every tool to share the same internal output shape.
 `spatial` is the honesty layer: it declares the current CRS/measurement assumptions and carries structured warnings that agents, scripts, and browser clients can inspect directly.
 
+## Expression Runs
+
+`POST /api/expressions/run` executes a [`swb.spatial-expression.v1`](serialized-spatial-expression.md)
+document in a single request instead of one `POST /api/run` round trip per step.
+
+```json
+{
+  "expression": {
+    "version": 1,
+    "state": { "layers": [{ "id": "source-layer", "datasetRef": "dataset://abc123" }] },
+    "steps": [
+      { "id": "buffer", "tool": "BufferTool", "params": { "Input Layer": "source-layer", "Distance": 1, "Units": "kilometers" } },
+      { "id": "export", "tool": "ExportTool", "params": { "Layer": { "$ref": "buffer.state.added[0].id" }, "Format": "GeoJSON" } }
+    ]
+  },
+  "datasetTtlMs": 900000
+}
+```
+
+- The expression is validated with `validateExpression()` (version `1`, unique step ids, at most 20 steps and 256 KiB) and every step tool is checked against the headless catalog before anything runs. Failures return HTTP `400` with `code: "INVALID_EXPRESSION"` or `code: "UNSUPPORTED_TOOL"`.
+- Steps run sequentially through `runExpression()`. Each step goes through the same path as `POST /api/run`: layer/feature/vertex limits, tool parameter bounds, concurrency limit, and a worker thread terminated after `TOOL_TIMEOUT_MS`.
+- `$ref` values resolve against completed steps only (for example `{ "$ref": "buffer.state.added[0].id" }`).
+- `dataset://` handles work across steps: when the initial state uses `datasetRef` layers, each step's output layers are registered as new handles and resolved again for the next step, so GeoJSON is not re-sent. The `x-workbench-owner` header applies to every step.
+- Execution stops at the first failing step. A tool validation failure returns HTTP `200` with `ok: false`; a guardrail or dataset failure returns that step's status code (for example `422` `PARAM_LIMIT` or `403`). Both include `failedStep`, `error`, and `code` when available.
+
+Response shape:
+
+```json
+{
+  "ok": true,
+  "schema": "swb.spatial-expression.v1",
+  "version": 1,
+  "steps": [
+    {
+      "id": "buffer",
+      "tool": "BufferTool",
+      "ok": true,
+      "statusCode": 200,
+      "status": { "code": 0, "message": "Buffered layer added to map." },
+      "output": {},
+      "spatial": {},
+      "execution": { "datasetHandles": { "read": ["dataset://abc123"], "produced": [], "expired": [] } },
+      "added": [{ "id": "result-1", "name": "Buffer", "datasetRef": "dataset://def456" }],
+      "removed": []
+    }
+  ],
+  "state": { "layers": [] },
+  "execution": {
+    "startedAt": "2026-07-21T03:27:44.000Z",
+    "finishedAt": "2026-07-21T03:27:44.120Z",
+    "durationMs": 120,
+    "stepCount": 2,
+    "completedSteps": 2
+  }
+}
+```
+
+Each step receipt is the corresponding `POST /api/run` response without its full
+`state` (only `added`/`removed` are kept); the top-level `state` is the final
+state after the last completed step.
+
 ## Workload limits
 
 `POST /api/run` is bounded: payload size, layer/feature/vertex counts,
@@ -228,6 +291,8 @@ self-hosted instance.
 ## Client choices
 
 - Use `POST /api/run` directly for scripts and deterministic integrations.
+- Use `POST /api/expressions/run` when the tool chain is already decided and
+  should execute in one request.
 - Use [`scripts/workbench-cli.js`](../scripts/workbench-cli.js) for a small CLI
   wrapper around the same API.
 - Use the MCP adapter when the caller already speaks MCP; see

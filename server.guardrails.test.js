@@ -423,6 +423,34 @@ describe('API workload guardrails', () => {
     }
   });
 
+  test('POST /api/expressions/run enforces EXPRESSION_TIMEOUT_MS across the whole chain', async () => {
+    process.env.EXPRESSION_TIMEOUT_MS = '1';
+    try {
+      const response = await requestJson(baseUrl, '/api/expressions/run', {
+        body: {
+          expression: {
+            version: 1,
+            state: { bbox: [-118.5, 33.5, -117.5, 34.5] },
+            steps: [
+              { id: 'points', tool: 'RandomPointsTool', params: { 'Points Count': 5 } },
+              { id: 'export', tool: 'ExportTool', params: { Layer: { $ref: 'points.state.added[0].id' }, Format: 'GeoJSON' } },
+            ],
+          },
+        },
+      });
+      const data = response.json();
+
+      expect(response.status).toBe(503);
+      expect(data.ok).toBe(false);
+      expect(data.failedStep).toBe('points');
+      expect(['EXECUTION_TIMEOUT', 'EXPRESSION_TIMEOUT']).toContain(data.code);
+      expect(data.steps).toHaveLength(1);
+    } finally {
+      delete process.env.EXPRESSION_TIMEOUT_MS;
+    }
+    await waitForActiveRuns(0);
+  });
+
   test('timeout does not block unrelated parent-process requests while worker is running', async () => {
     process.env.TOOL_TIMEOUT_MS = '50';
     try {
@@ -509,8 +537,9 @@ describe('API workload guardrails', () => {
       expect.arrayContaining(['MAX_LAYERS', 'MAX_FEATURES', 'MAX_VERTICES', 'TOOL_TIMEOUT_MS', 'MAX_CONCURRENT_RUNS']),
     );
     expect(data.limitConfiguration.startupOnly).toEqual(
-      expect.arrayContaining(['MAX_REQUEST_BYTES', 'API_RUN_RATE_LIMIT_MAX', 'API_RUN_RATE_LIMIT_WINDOW_MS']),
+      expect.arrayContaining(['MAX_REQUEST_BYTES', 'API_RUN_RATE_LIMIT_MAX', 'API_RUN_RATE_LIMIT_WINDOW_MS', 'API_EXPRESSION_RATE_LIMIT_MAX']),
     );
+    expect(data.limitConfiguration.dynamic).toEqual(expect.arrayContaining(['EXPRESSION_TIMEOUT_MS']));
   });
 
   test('concurrent requests are bounded by MAX_CONCURRENT_RUNS', async () => {
@@ -600,6 +629,50 @@ describe('API workload guardrails', () => {
       else process.env.API_RUN_RATE_LIMIT_MAX = savedMax;
       if (savedWindow === undefined) delete process.env.API_RUN_RATE_LIMIT_WINDOW_MS;
       else process.env.API_RUN_RATE_LIMIT_WINDOW_MS = savedWindow;
+    }
+  });
+
+  test('POST /api/expressions/run uses its own stricter rate limit budget', async () => {
+    const savedMax = process.env.API_EXPRESSION_RATE_LIMIT_MAX;
+    process.env.API_EXPRESSION_RATE_LIMIT_MAX = '1';
+
+    jest.resetModules();
+    global.turf = require('@turf/turf');
+    global.L = { Polygon: function Polygon() {} };
+
+    let freshServer;
+    try {
+      const { app: freshApp } = require('./server');
+      freshServer = freshApp.listen(0);
+      await new Promise((resolve) => freshServer.once('listening', resolve));
+      const freshBaseUrl = `http://127.0.0.1:${freshServer.address().port}`;
+
+      const body = {
+        expression: {
+          version: 1,
+          state: { layers: [], bbox: [-118.5, 33.5, -117.5, 34.5] },
+          steps: [{ id: 'points', tool: 'RandomPointsTool', params: { 'Points Count': 1 } }],
+        },
+      };
+
+      const resp1 = await requestJson(freshBaseUrl, '/api/expressions/run', { body });
+      const resp2 = await requestJson(freshBaseUrl, '/api/expressions/run', { body });
+      const runResp = await requestJson(freshBaseUrl, '/api/run', {
+        body: { tool: 'RandomPointsTool', params: { 'Points Count': 1 }, state: body.expression.state },
+      });
+
+      expect(resp1.status).toBe(200);
+      expect(resp2.status).toBe(429);
+      expect(resp2.json()).toEqual(expect.objectContaining({ ok: false, code: 'RATE_LIMIT' }));
+      expect(runResp.status).toBe(200);
+    } finally {
+      if (freshServer) {
+        await new Promise((resolve, reject) =>
+          freshServer.close((err) => (err ? reject(err) : resolve())),
+        );
+      }
+      if (savedMax === undefined) delete process.env.API_EXPRESSION_RATE_LIMIT_MAX;
+      else process.env.API_EXPRESSION_RATE_LIMIT_MAX = savedMax;
     }
   });
 

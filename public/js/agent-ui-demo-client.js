@@ -373,12 +373,24 @@
     mountMap();
   }
 
+  let runtimeCartoKey = '';
+  fetch('/api/runtime-config')
+    .then((r) => (r.ok ? r.json() : {}))
+    .then((cfg) => {
+      if (cfg && cfg.cartoBasemapKey) {
+        runtimeCartoKey = cfg.cartoBasemapKey;
+        render();
+      }
+    })
+    .catch(() => {});
+
   function mountMap() {
     const mapEl = document.getElementById('demoLeafletHost');
     if (!mapEl || typeof window.L === 'undefined') return;
     try {
       const map = window.L.map(mapEl, { attributionControl: false }).setView([34.03, -118.25], 11);
-      window.L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', { maxZoom: 18 }).addTo(map);
+      const keySuffix = runtimeCartoKey ? `?key=${encodeURIComponent(runtimeCartoKey)}` : '';
+      window.L.tileLayer(`https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png${keySuffix}`, { maxZoom: 18 }).addTo(map);
       const boundsList = [];
       state.layers.forEach((layer) => {
         if (!layer.geojson) return;

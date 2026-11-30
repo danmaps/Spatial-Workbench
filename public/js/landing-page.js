@@ -60,6 +60,30 @@
     export: { request: null, response: null, geojson: null },
   };
 
+  let cartoBasemapKey = '';
+  let basemapTileLayer = null;
+
+  function applyBasemapTiles() {
+    if (!map || typeof window.L === 'undefined') return;
+    const suffix = cartoBasemapKey ? `?key=${encodeURIComponent(cartoBasemapKey)}` : '';
+    if (basemapTileLayer && typeof map.removeLayer === 'function') {
+      map.removeLayer(basemapTileLayer);
+    }
+    basemapTileLayer = window.L.tileLayer(`https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png${suffix}`, {
+      maxZoom: 18,
+    }).addTo(map);
+  }
+
+  fetch('/api/runtime-config')
+    .then((r) => (r.ok ? r.json() : {}))
+    .then((cfg) => {
+      if (cfg && cfg.cartoBasemapKey) {
+        cartoBasemapKey = cfg.cartoBasemapKey;
+        applyBasemapTiles();
+      }
+    })
+    .catch(() => {});
+
   function initMap() {
     if (!mapCanvas || typeof window.L === 'undefined' || map) return;
     try {
@@ -68,9 +92,7 @@
         zoomControl: true,
       }).setView([34.049, -118.248], 13);
 
-      window.L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-        maxZoom: 18,
-      }).addTo(map);
+      applyBasemapTiles();
 
       mapLayerGroup = window.L.featureGroup().addTo(map);
     } catch (_) {}

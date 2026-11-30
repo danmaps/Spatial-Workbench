@@ -19,7 +19,7 @@ const { createStyleLegend, openLayerStyleEditor, closeLayerStyleEditor } = requi
 const { createDrawStyleGuard } = require('./ui/draw-style-guard');
 const { createClearFeatureSelectionButton } = require('./ui/clear-feature-selection');
 const { createHistoryStack, shouldHandleUndoRedoShortcut } = require('./ui/history-stack');
-const { buildShareUrl, decodeWorkspaceShareHash } = require('./ui/workspace-share');
+const { buildShareUrlAsync, decodeWorkspaceShareHashAsync } = require('./ui/workspace-share');
 const {
     getComparisonSummaryMeta,
     getGroupSummaryMeta,
@@ -168,7 +168,7 @@ async function shareCurrentWorkspace() {
         ? { lat: center.lat, lng: center.lng, zoom, basemap: prefs.basemap }
         : null;
 
-    const result = buildShareUrl({
+    const result = await buildShareUrlAsync({
         baseUrl: typeof window !== 'undefined' && window.location ? window.location.href : '',
         viewport,
         snapshot: state.captureWorkspaceSnapshot(),
@@ -197,9 +197,9 @@ async function shareCurrentWorkspace() {
     return result;
 }
 
-function hydrateWorkspaceFromHash() {
+async function hydrateWorkspaceFromHash() {
     if (typeof window === 'undefined' || !window.location || !window.location.hash) return false;
-    const decoded = decodeWorkspaceShareHash(window.location.hash);
+    const decoded = await decodeWorkspaceShareHashAsync(window.location.hash);
     if (!decoded) return false;
 
     if (decoded.viewport?.basemap) {
@@ -1947,8 +1947,9 @@ document.addEventListener('keydown', (event) => {
     }
 });
 
-document.addEventListener('DOMContentLoaded', () => {
-    if (!hydrateWorkspaceFromHash()) {
+document.addEventListener('DOMContentLoaded', async () => {
+    const hydrated = await hydrateWorkspaceFromHash();
+    if (!hydrated) {
         updateDataContent();
     }
 });

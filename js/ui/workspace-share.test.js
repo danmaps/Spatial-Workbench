@@ -1,8 +1,13 @@
+/** @jest-environment node */
+
 const {
   SHARE_VERSION,
   encodeWorkspaceShareHash,
+  encodeWorkspaceShareHashAsync,
   decodeWorkspaceShareHash,
+  decodeWorkspaceShareHashAsync,
   buildShareUrl,
+  buildShareUrlAsync,
 } = require('./workspace-share');
 
 describe('shareable workspace snapshots (#179)', () => {
@@ -60,9 +65,73 @@ describe('shareable workspace snapshots (#179)', () => {
     expect(oversized.hash).toBeNull();
   });
 
-  test('returns null safely for unrelated, empty, or corrupted hashes', () => {
+  test('returns null safely for unrelated, empty, or corrupted hashes', async () => {
     expect(decodeWorkspaceShareHash('')).toBeNull();
     expect(decodeWorkspaceShareHash('#other=123')).toBeNull();
     expect(decodeWorkspaceShareHash('#state=not-valid-base64!!!')).toBeNull();
+    expect(await decodeWorkspaceShareHashAsync('#s=not-valid-deflate!!!')).toBeNull();
+  });
+
+  test('compresses #s= share URLs dramatically with deflate-raw while keeping legacy #state= compatible', async () => {
+    const tenPointsSnapshot = {
+      layers: [
+        {
+          id: 'e1ee1140-e9e2-47ea-b989-db4f9bbee3a8',
+          datasetId: '6f0e9096-075a-4695-bad4-779c633421a4',
+          name: '',
+          visible: true,
+          symbology: { version: 'swb.style.v1', mode: 'single', paint: { fillColor: '#38bdf8' } },
+          toolMetadata: { name: 'Random Points', params: { 'Points Count': 10 } },
+          toolHistory: [{ name: 'Random Points', params: { 'Points Count': 10 } }],
+          geojson: {
+            type: 'FeatureCollection',
+            features: Array.from({ length: 10 }, (_, idx) => ({
+              type: 'Feature',
+              id: `e1ee1140-e9e2-47ea-b989-db4f9bbee3a8-${idx + 1}`,
+              properties: {
+                __id: `e1ee1140-e9e2-47ea-b989-db4f9bbee3a8-${idx + 1}`,
+                __datasetId: `e1ee1140-e9e2-47ea-b989-db4f9bbee3a8-${idx + 1}`,
+              },
+              geometry: { type: 'Point', coordinates: [-115.05597712345 - idx * 0.2, 29.64038812345 + idx * 0.5] },
+            })),
+          },
+        },
+      ],
+      selection: {
+        activeLayerId: 'e1ee1140-e9e2-47ea-b989-db4f9bbee3a8',
+        selectedLayerIds: ['e1ee1140-e9e2-47ea-b989-db4f9bbee3a8'],
+        selectedFeaturesByLayerId: {},
+      },
+    };
+
+    const legacy = buildShareUrl({
+      baseUrl: 'https://workbench.dannymcvey.com/workbench-gis',
+      viewport: { lat: 34, lng: -117, zoom: 7, basemap: 'dark_all' },
+      snapshot: tenPointsSnapshot,
+    });
+    const compact = await buildShareUrlAsync({
+      baseUrl: 'https://workbench.dannymcvey.com/workbench-gis',
+      viewport: { lat: 34, lng: -117, zoom: 7, basemap: 'dark_all' },
+      snapshot: tenPointsSnapshot,
+    });
+
+    expect(compact.ok).toBe(true);
+    expect(compact.hash.startsWith('#s=')).toBe(true);
+    expect(compact.length).toBeLessThan(legacy.length / 4);
+
+    const decodedCompact = await decodeWorkspaceShareHashAsync(compact.hash);
+    expect(decodedCompact.viewport).toEqual({ lat: 34, lng: -117, zoom: 7, basemap: 'dark_all' });
+    expect(decodedCompact.snapshot.layers).toHaveLength(1);
+    expect(decodedCompact.snapshot.layers[0].symbology).toEqual(
+      expect.objectContaining({ mode: 'single', paint: { fillColor: '#38bdf8' } })
+    );
+    expect(decodedCompact.snapshot.layers[0].geojson.features).toHaveLength(10);
+    expect(decodedCompact.snapshot.layers[0].toolHistory).toEqual([
+      { name: 'Random Points', params: { 'Points Count': 10 } },
+    ]);
+
+    // Legacy #state= still decodes through decodeWorkspaceShareHashAsync
+    const decodedLegacy = await decodeWorkspaceShareHashAsync(legacy.hash);
+    expect(decodedLegacy.snapshot.layers[0].geojson.features).toHaveLength(10);
   });
 });

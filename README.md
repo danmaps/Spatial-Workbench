@@ -224,12 +224,13 @@ Spatial Workbench also includes a thin MCP server that wraps the existing headle
 npm run mcp:server
 ```
 
-By default it starts a local ephemeral Workbench API and exposes four MCP tools:
+By default it starts a local ephemeral Workbench API and exposes five MCP tools:
 
 - `list_tools` -> wraps `GET /api/run`
 - `get_runtime_info` -> wraps `GET /api/state`
 - `inspect_state` -> summarizes caller-provided serialized state without persisting it
 - `run_tool` -> wraps `POST /api/run`
+- `run_spatial_expression` -> wraps `POST /api/expressions/run`
 
 What those tools are for:
 
@@ -237,6 +238,7 @@ What those tools are for:
 - `get_runtime_info` returns runtime capabilities, limits, spatial assumptions, and the request-scoped session model
 - `inspect_state` returns layer and selection summaries for the supplied state, keeping state ownership with the caller
 - `run_tool` executes one supported tool against request-scoped serialized `state`
+- `run_spatial_expression` executes a whole `swb.spatial-expression.v1` tool chain in one call and returns per-step receipts plus the final state
 
 Typical MCP flow:
 

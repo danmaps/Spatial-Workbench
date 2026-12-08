@@ -87,6 +87,23 @@ async function runToolPayload(args) {
   };
 }
 
+async function runExpressionPayload(args) {
+  const runtime = await runtimeManager.getRuntime();
+  const response = await requestJson(runtime.baseUrl, '/api/expressions/run', {
+    method: 'POST',
+    body: {
+      expression: args.expression,
+      ...(args.datasetTtlMs !== undefined ? { datasetTtlMs: args.datasetTtlMs } : {}),
+    },
+  });
+
+  return {
+    apiUrl: runtime.baseUrl,
+    statusCode: response.status,
+    ...(response.data || {}),
+  };
+}
+
 function createTextResult(payload, options = {}) {
   return {
     content: [
@@ -217,6 +234,55 @@ server.registerTool(
   async (args) => {
     try {
       const payload = await runToolPayload(args);
+      const isError = payload.statusCode >= 400 || payload.ok === false;
+      return createTextResult(payload, { isError });
+    } catch (error) {
+      return createTextResult(
+        {
+          ok: false,
+          error: error.message || 'Failed to reach the headless API.',
+        },
+        { isError: true }
+      );
+    }
+  }
+);
+
+server.registerTool(
+  'run_spatial_expression',
+  {
+    title: 'Run Spatial Expression',
+    description: 'Wrap POST /api/expressions/run and execute a swb.spatial-expression.v1 multi-step tool chain in one call. Steps run sequentially under the same guardrails as run_tool; params may reference completed steps with { "$ref": "<stepId>.state.added[0].id" }.',
+    inputSchema: {
+      expression: z.object({
+        version: z.number().describe('Expression version; must be 1.'),
+        state: z.record(z.string(), z.any()).describe('Initial request-scoped Workbench state; layers may use dataset:// handles.'),
+        steps: z.array(z.object({
+          id: z.string(),
+          tool: z.string(),
+          params: z.record(z.string(), z.any()).optional(),
+        }).passthrough()).min(1),
+      }).passthrough().describe('swb.spatial-expression.v1 document.'),
+      datasetTtlMs: z.number().positive().optional().describe('Optional TTL for dataset handles produced while running in dataset-handle mode.'),
+    },
+    outputSchema: {
+      apiUrl: z.string().optional(),
+      statusCode: z.number().optional(),
+      ok: z.boolean(),
+      schema: z.string().optional(),
+      version: z.number().optional(),
+      failedStep: z.string().optional(),
+      steps: z.array(z.object({}).passthrough()).optional(),
+      state: z.any().nullable().optional(),
+      execution: z.any().optional(),
+      error: z.string().optional(),
+      code: z.string().optional(),
+      details: z.any().optional(),
+    },
+  },
+  async (args) => {
+    try {
+      const payload = await runExpressionPayload(args);
       const isError = payload.statusCode >= 400 || payload.ok === false;
       return createTextResult(payload, { isError });
     } catch (error) {

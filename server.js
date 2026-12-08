@@ -23,6 +23,12 @@ const { runToolInWorker, getActiveWorkerCount } = require('./js/runtime/workerEx
 const { createSpatialSession, normalizeSpatialRequest, SPATIAL_METADATA } = require('./js/spatial');
 const { createInMemoryDatasetStore, formatDatasetRef, parseDatasetRef } = require('./js/runtime/datasetStore');
 const { getInputLayerIds } = require('./js/runtime/executionSpec');
+const {
+  DEFAULT_MAX_BYTES: DEFAULT_MAX_EXPRESSION_BYTES,
+  DEFAULT_MAX_STEPS: DEFAULT_MAX_EXPRESSION_STEPS,
+  runExpression,
+  validateExpression,
+} = require('./js/runtime/spatialExpression');
 const { CONTRACT_VERSION } = require('./js/components/contracts');
 const { OPENUI_COMPONENT_CATALOG, OPENUI_ROOT_LAYOUTS, generateOpenUISystemPrompt } = require('./js/components/adapters/openui');
 const { PROTOTYPE_OPENUI_EXPRESSIONS, PROTOTYPE_STUDY_SITES_FIXTURE } = require('./js/components/prototype');
@@ -42,6 +48,8 @@ const DEFAULT_TOOL_TIMEOUT_MS = 30000; // 30 s
 const DEFAULT_MAX_CONCURRENT_RUNS = 10;
 const DEFAULT_API_RUN_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const DEFAULT_API_RUN_RATE_LIMIT_MAX = 60;
+const DEFAULT_API_EXPRESSION_RATE_LIMIT_MAX = 10;
+const DEFAULT_EXPRESSION_TIMEOUT_MS = 60000; // 60 s for a whole expression run
 // Tool-specific parameter bounds
 const DEFAULT_MAX_RANDOM_POINTS = 10000;
 const DEFAULT_MAX_BUFFER_DISTANCE = 500; // in the requested units
@@ -119,6 +127,22 @@ app.use('/api/run', (req, res, next) => (
   req.method === 'POST' ? apiRunLimiter(req, res, next) : next()
 ));
 
+// Expression runs execute up to DEFAULT_MAX_STEPS tools per request, so they get
+// a separate, stricter request budget instead of sharing the /api/run counter.
+const apiExpressionLimiter = rateLimit
+  ? rateLimit({
+    windowMs: getEnvInt('API_RUN_RATE_LIMIT_WINDOW_MS', DEFAULT_API_RUN_RATE_LIMIT_WINDOW_MS),
+    max: getEnvInt('API_EXPRESSION_RATE_LIMIT_MAX', DEFAULT_API_EXPRESSION_RATE_LIMIT_MAX),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { ok: false, error: 'Too many spatial expression requests — try again shortly.', code: 'RATE_LIMIT' },
+  })
+  : (req, res, next) => next();
+
+app.use('/api/expressions/run', (req, res, next) => (
+  req.method === 'POST' ? apiExpressionLimiter(req, res, next) : next()
+));
+
 app.use(express.json({ limit: maxRequestBytes }));
 
 function countGeojsonFeatures(geojson) {
@@ -180,8 +204,12 @@ function parseStrictNumber(value) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function invalidParameterResponse(res, param, received, message, limit) {
-  return res.status(422).json({
+function runResult(statusCode, payload) {
+  return { statusCode, payload };
+}
+
+function invalidParameterResponse(param, received, message, limit) {
+  return runResult(422, {
     ok: false,
     error: message,
     code: 'PARAM_INVALID',
@@ -565,6 +593,9 @@ app.get('/api/state', (_req, res) => {
       maxConcurrentRuns: getEnvInt('MAX_CONCURRENT_RUNS', DEFAULT_MAX_CONCURRENT_RUNS),
       maxRandomPoints: getEnvInt('MAX_RANDOM_POINTS', DEFAULT_MAX_RANDOM_POINTS),
       maxBufferDistance: getEnvInt('MAX_BUFFER_DISTANCE', DEFAULT_MAX_BUFFER_DISTANCE),
+      maxExpressionSteps: DEFAULT_MAX_EXPRESSION_STEPS,
+      maxExpressionBytes: DEFAULT_MAX_EXPRESSION_BYTES,
+      expressionTimeoutMs: getEnvInt('EXPRESSION_TIMEOUT_MS', DEFAULT_EXPRESSION_TIMEOUT_MS),
     },
     limitConfiguration: {
       // Read per request, so changes take effect without a restart.
@@ -576,12 +607,14 @@ app.get('/api/state', (_req, res) => {
         'MAX_CONCURRENT_RUNS',
         'MAX_RANDOM_POINTS',
         'MAX_BUFFER_DISTANCE',
+        'EXPRESSION_TIMEOUT_MS',
       ],
       // Bound to middleware constructed at startup; a restart is required.
       startupOnly: [
         'MAX_REQUEST_BYTES',
         'API_RUN_RATE_LIMIT_MAX',
         'API_RUN_RATE_LIMIT_WINDOW_MS',
+        'API_EXPRESSION_RATE_LIMIT_MAX',
       ],
     },
     execution: {
@@ -593,6 +626,7 @@ app.get('/api/state', (_req, res) => {
       'Pass state into POST /api/run and receive the updated state back in the response.',
       'Use /api/datasets to register large GeoJSON payloads and reference them by handle across calls.',
       'POST /api/run executes in a worker thread that is terminated when TOOL_TIMEOUT_MS elapses.',
+      'POST /api/expressions/run executes a swb.spatial-expression.v1 chain in one request; every step uses the POST /api/run guardrails.',
       'workloadLimits values listed in limitConfiguration.dynamic are re-read per request; startupOnly values require a restart.',
     ],
   });
@@ -750,7 +784,7 @@ app.get('/api/run', (_req, res) => {
   });
 });
 
-app.post('/api/run', async (req, res) => {
+async function executeHeadlessRun(body, ownerId, options = {}) {
   try {
     // -----------------------------------------------------------------------
     // Workload guardrails
@@ -758,11 +792,14 @@ app.post('/api/run', async (req, res) => {
     const maxLayers = getEnvInt('MAX_LAYERS', DEFAULT_MAX_LAYERS);
     const maxFeatures = getEnvInt('MAX_FEATURES', DEFAULT_MAX_FEATURES);
     const maxVertices = getEnvInt('MAX_VERTICES', DEFAULT_MAX_VERTICES);
-    const toolTimeoutMs = getEnvInt('TOOL_TIMEOUT_MS', DEFAULT_TOOL_TIMEOUT_MS);
+    const configuredToolTimeoutMs = getEnvInt('TOOL_TIMEOUT_MS', DEFAULT_TOOL_TIMEOUT_MS);
+    const toolTimeoutMs = options.maxTimeoutMs > 0
+      ? (configuredToolTimeoutMs > 0 ? Math.min(configuredToolTimeoutMs, options.maxTimeoutMs) : options.maxTimeoutMs)
+      : configuredToolTimeoutMs;
     const maxConcurrentRuns = getEnvInt('MAX_CONCURRENT_RUNS', DEFAULT_MAX_CONCURRENT_RUNS);
 
     if (getActiveWorkerCount() >= maxConcurrentRuns) {
-      return res.status(503).json({
+      return runResult(503, {
         ok: false,
         error: 'Server capacity reached. Too many concurrent spatial requests — try again shortly.',
         code: 'CONCURRENCY_LIMIT',
@@ -770,11 +807,9 @@ app.post('/api/run', async (req, res) => {
       });
     }
 
-    const body = req.body || {};
-
     const requestLayers = Array.isArray(body.state?.layers) ? body.state.layers : [];
     if (requestLayers.length > maxLayers) {
-      return res.status(422).json({
+      return runResult(422, {
         ok: false,
         error: `Request exceeds the maximum allowed layer count of ${maxLayers}.`,
         code: 'LAYER_LIMIT',
@@ -793,7 +828,6 @@ app.post('/api/run', async (req, res) => {
       const requestedCount = parseStrictNumber(rawCount);
       if (rawCount !== undefined && (requestedCount === null || !Number.isInteger(requestedCount) || requestedCount <= 0)) {
         return invalidParameterResponse(
-          res,
           'Points Count',
           rawCount,
           'RandomPointsTool: "Points Count" must be a finite positive integer.',
@@ -801,7 +835,7 @@ app.post('/api/run', async (req, res) => {
         );
       }
       if (requestedCount > maxRandomPoints) {
-        return res.status(422).json({
+        return runResult(422, {
           ok: false,
           error: `RandomPointsTool: "Points Count" (${requestedCount}) exceeds the maximum of ${maxRandomPoints}.`,
           code: 'PARAM_LIMIT',
@@ -817,7 +851,6 @@ app.post('/api/run', async (req, res) => {
       const requestedDistance = parseStrictNumber(rawDistance);
       if (rawDistance !== undefined && requestedDistance === null) {
         return invalidParameterResponse(
-          res,
           'Distance',
           rawDistance,
           'BufferTool: "Distance" must be a finite number.',
@@ -825,7 +858,7 @@ app.post('/api/run', async (req, res) => {
         );
       }
       if (Math.abs(requestedDistance) > maxBufferDistance) {
-        return res.status(422).json({
+        return runResult(422, {
           ok: false,
           error: `BufferTool: "Distance" (${requestedDistance}) exceeds the maximum absolute value of ${maxBufferDistance}.`,
           code: 'PARAM_LIMIT',
@@ -838,10 +871,9 @@ app.post('/api/run', async (req, res) => {
 
     // -----------------------------------------------------------------------
 
-    const ownerId = getDatasetOwnerId(req);
     const datasetTtlMs = getDatasetTtlMs(body.datasetTtlMs);
     if (body.datasetTtlMs !== undefined && datasetTtlMs === null) {
-      return res.status(400).json({
+      return runResult(400, {
         ok: false,
         error: 'datasetTtlMs must be a positive number.',
       });
@@ -854,7 +886,7 @@ app.post('/api/run', async (req, res) => {
       resolvedState = resolved.state;
       resolvedDatasetInputs = resolved.resolvedInputs;
     } catch (error) {
-      return res.status(error.statusCode || 500).json({
+      return runResult(error.statusCode || 500, {
         ok: false,
         error: error.message || 'Failed to resolve dataset references.',
         ...(error.details ? { details: error.details } : {}),
@@ -871,7 +903,7 @@ app.post('/api/run', async (req, res) => {
     const spatial = createSpatialSession(spatialRequest.warnings);
 
     if (!spatialRequest.ok) {
-      return res.status(400).json({
+      return runResult(400, {
         ok: false,
         error: 'Invalid spatial input.',
         validation: spatialRequest.validation,
@@ -885,7 +917,7 @@ app.post('/api/run', async (req, res) => {
       ? countGeojsonFeatures(executionState.featureCollection)
       : resolvedLayers.reduce((sum, l) => sum + countGeojsonFeatures(l?.geojson), 0);
     if (totalFeatures > maxFeatures) {
-      return res.status(422).json({
+      return runResult(422, {
         ok: false,
         error: `Request exceeds the maximum allowed feature count of ${maxFeatures}.`,
         code: 'FEATURE_LIMIT',
@@ -898,7 +930,7 @@ app.post('/api/run', async (req, res) => {
       ? countGeojsonVertices(executionState.featureCollection)
       : countLayersVertices(resolvedLayers);
     if (totalVertices > maxVertices) {
-      return res.status(422).json({
+      return runResult(422, {
         ok: false,
         error: `Request exceeds the maximum allowed vertex/coordinate count of ${maxVertices}.`,
         code: 'VERTEX_LIMIT',
@@ -940,7 +972,7 @@ app.post('/api/run', async (req, res) => {
       .map((entry) => entry.datasetRef)
       .filter(Boolean);
 
-    res.json({
+    return runResult(200, {
       ...result,
       spatial: spatial.toJSON(),
       execution: buildExecutionReceipt({
@@ -958,13 +990,162 @@ app.post('/api/run', async (req, res) => {
       }),
     });
   } catch (error) {
-    const statusCode = error.statusCode || 500;
-    res.status(statusCode).json({
+    return runResult(error.statusCode || 500, {
       ok: false,
       error: error.message || 'Failed to run tool',
       ...(error.code ? { code: error.code } : {}),
       ...(error.limit !== undefined ? { limit: error.limit } : {}),
       ...(error.details ? { details: error.details } : {}),
+    });
+  }
+}
+
+app.post('/api/run', async (req, res) => {
+  const { statusCode, payload } = await executeHeadlessRun(req.body || {}, getDatasetOwnerId(req));
+  res.status(statusCode).json(payload);
+});
+
+function summarizeExpressionStep(step) {
+  const { state: stepState, statusCode, ...response } = step.response || {};
+  return {
+    id: step.id,
+    tool: step.tool,
+    ok: step.ok,
+    statusCode,
+    ...response,
+    ...(Array.isArray(stepState?.added) ? { added: stepState.added } : {}),
+    ...(Array.isArray(stepState?.removed) ? { removed: stepState.removed } : {}),
+  };
+}
+
+app.get('/api/expressions/run', (_req, res) => {
+  res.json({
+    ok: true,
+    method: 'POST',
+    schema: 'swb.spatial-expression.v1',
+    limits: {
+      maxSteps: DEFAULT_MAX_EXPRESSION_STEPS,
+      maxBytes: DEFAULT_MAX_EXPRESSION_BYTES,
+      expressionTimeoutMs: getEnvInt('EXPRESSION_TIMEOUT_MS', DEFAULT_EXPRESSION_TIMEOUT_MS),
+    },
+    supportedTools: getHeadlessToolCatalog().map((tool) => tool.key),
+    notes: [
+      'Runs a swb.spatial-expression.v1 document in one request; each step executes through the same worker-isolated guardrails as POST /api/run.',
+      'Step params may reference completed steps with { "$ref": "<stepId>.<path>" }, e.g. { "$ref": "points.state.added[0].id" }.',
+      'State layers may use dataset:// handles; produced layers are returned as dataset handles and resolved again for later steps.',
+      'The whole expression shares an EXPRESSION_TIMEOUT_MS budget; each step is also capped by TOOL_TIMEOUT_MS.',
+      'Execution stops at the first failing step. Tool validation failures return HTTP 200 with ok: false; guardrail failures return the step status code.',
+    ],
+    requestShape: {
+      expression: {
+        version: 1,
+        state: { bbox: [-118.5, 33.5, -118.2, 33.8] },
+        steps: [
+          { id: 'points', tool: 'RandomPointsTool', params: { 'Points Count': 5, 'Inside Polygon': false } },
+          {
+            id: 'buffer',
+            tool: 'BufferTool',
+            params: { 'Input Layer': { $ref: 'points.state.added[0].id' }, Distance: 0.5, Units: 'kilometers' },
+          },
+        ],
+      },
+      datasetTtlMs: 900000,
+    },
+  });
+});
+
+app.post('/api/expressions/run', async (req, res) => {
+  const body = req.body || {};
+  const expression = body.expression;
+  const ownerId = getDatasetOwnerId(req);
+
+  try {
+    validateExpression(expression, { maxSteps: DEFAULT_MAX_EXPRESSION_STEPS, maxBytes: DEFAULT_MAX_EXPRESSION_BYTES });
+  } catch (error) {
+    return res.status(400).json({
+      ok: false,
+      error: error.message || 'Invalid expression.',
+      code: error.code || 'INVALID_EXPRESSION',
+    });
+  }
+
+  const supportedTools = new Set(getHeadlessToolCatalog().map((tool) => tool.key));
+  const unsupportedStep = expression.steps.find((step) => !supportedTools.has(step.tool));
+  if (unsupportedStep) {
+    return res.status(400).json({
+      ok: false,
+      error: `Expression step ${unsupportedStep.id} uses unsupported headless tool: ${unsupportedStep.tool}`,
+      code: 'UNSUPPORTED_TOOL',
+      step: unsupportedStep.id,
+      tool: unsupportedStep.tool,
+    });
+  }
+
+  if (body.datasetTtlMs !== undefined && getDatasetTtlMs(body.datasetTtlMs) === null) {
+    return res.status(400).json({
+      ok: false,
+      error: 'datasetTtlMs must be a positive number.',
+    });
+  }
+
+  const expressionTimeoutMs = getEnvInt('EXPRESSION_TIMEOUT_MS', DEFAULT_EXPRESSION_TIMEOUT_MS);
+  const startedAt = new Date();
+  const deadline = expressionTimeoutMs > 0 ? startedAt.getTime() + expressionTimeoutMs : Infinity;
+  try {
+    const result = await runExpression(expression, async ({ tool, params, state }) => {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return {
+          ok: false,
+          statusCode: 503,
+          error: `Expression exceeded the maximum total execution time of ${expressionTimeoutMs} ms.`,
+          code: 'EXPRESSION_TIMEOUT',
+          limit: expressionTimeoutMs,
+        };
+      }
+      const { statusCode, payload } = await executeHeadlessRun({
+        tool,
+        params,
+        state,
+        ...(body.datasetTtlMs !== undefined ? { datasetTtlMs: body.datasetTtlMs } : {}),
+      }, ownerId, { maxTimeoutMs: Number.isFinite(remainingMs) ? remainingMs : undefined });
+      return {
+        ...payload,
+        ok: statusCode < 400 && payload.ok !== false,
+        statusCode,
+      };
+    }, { maxSteps: DEFAULT_MAX_EXPRESSION_STEPS, maxBytes: DEFAULT_MAX_EXPRESSION_BYTES });
+    const finishedAt = new Date();
+    const steps = result.steps.map(summarizeExpressionStep);
+    const failed = result.ok ? null : steps[steps.length - 1];
+    const statusCode = failed && failed.statusCode >= 400 ? failed.statusCode : 200;
+
+    return res.status(statusCode).json({
+      ok: result.ok,
+      schema: 'swb.spatial-expression.v1',
+      version: result.version,
+      ...(failed ? {
+        failedStep: failed.id,
+        error: failed.error || `Expression step ${failed.id} failed.`,
+        ...(failed.code ? { code: failed.code } : {}),
+      } : {}),
+      steps,
+      state: result.state,
+      execution: {
+        startedAt: startedAt.toISOString(),
+        finishedAt: finishedAt.toISOString(),
+        durationMs: finishedAt.getTime() - startedAt.getTime(),
+        stepCount: expression.steps.length,
+        completedSteps: steps.filter((step) => step.ok).length,
+      },
+    });
+  } catch (error) {
+    const isExpressionError = error.code === 'INVALID_EXPRESSION';
+    return res.status(isExpressionError ? 400 : (error.statusCode || 500)).json({
+      ok: false,
+      error: error.message || 'Failed to run expression.',
+      ...(error.code ? { code: error.code } : {}),
+      ...(error.reference ? { reference: error.reference } : {}),
     });
   }
 });
@@ -1218,6 +1399,8 @@ module.exports = {
   DEFAULT_MAX_CONCURRENT_RUNS,
   DEFAULT_MAX_RANDOM_POINTS,
   DEFAULT_MAX_BUFFER_DISTANCE,
+  DEFAULT_EXPRESSION_TIMEOUT_MS,
+  DEFAULT_API_EXPRESSION_RATE_LIMIT_MAX,
   DEFAULT_AI_TIMEOUT_MS,
   DEFAULT_AI_MAX_RETRIES,
 };

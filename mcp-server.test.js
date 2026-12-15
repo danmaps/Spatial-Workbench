@@ -57,6 +57,7 @@ describe('Spatial Workbench MCP server', () => {
       'get_runtime_info',
       'inspect_state',
       'run_tool',
+      'run_spatial_expression',
     ]));
   });
 
@@ -188,5 +189,43 @@ describe('Spatial Workbench MCP server', () => {
     expect(exportPayload.ok).toBe(true);
     expect(exportPayload.execution.inputLayerIds).toEqual([bufferedLayerId]);
     expect(exportPayload.output.download.data).toContain('"FeatureCollection"');
+  });
+
+  test('executes a multi-step spatial expression pipeline in one MCP call', async () => {
+    const exprResult = await client.request(
+      {
+        method: 'tools/call',
+        params: {
+          name: 'run_spatial_expression',
+          arguments: {
+            version: 1,
+            state: { bbox: [-118.5, 33.5, -118.2, 33.8] },
+            steps: [
+              {
+                id: 'pts',
+                tool: 'RandomPointsTool',
+                params: { 'Points Count': 3, 'Inside Polygon': false },
+              },
+              {
+                id: 'buf',
+                tool: 'BufferTool',
+                params: {
+                  'Input Layer': { $ref: 'pts.state.added[0].id' },
+                  Distance: 0.25,
+                  Units: 'kilometers',
+                },
+              },
+            ],
+          },
+        },
+      },
+      CallToolResultSchema
+    );
+
+    const payload = exprResult.structuredContent;
+    expect(payload.ok).toBe(true);
+    expect(payload.steps).toHaveLength(2);
+    expect(payload.execution.stepCount).toBe(2);
+    expect(payload.state.added).toHaveLength(1);
   });
 });

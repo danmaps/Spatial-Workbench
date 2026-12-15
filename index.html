@@ -47,7 +47,11 @@
                         <div class="attribute-mode-toggle" role="group" aria-label="Map feature click mode">
                             <button type="button" class="attribute-mode-button is-active" data-map-interaction-mode="select">Select</button>
                             <button type="button" class="attribute-mode-button" data-map-interaction-mode="inspect">Inspect</button>
+                            <button type="button" class="attribute-mode-button" data-map-interaction-mode="measure" title="Click map to measure geodesic distance, area, and bearing">Measure</button>
                         </div>
+                        <button id="askTheMapButton" type="button" class="btn btn-sm btn-outline-info" title="Ask the Map — Natural-language workflow planner (Cmd/Ctrl+K or /)">
+                            <i class="fas fa-wand-magic-sparkles me-1" aria-hidden="true"></i>Ask Map <kbd class="ask-map-kbd">⌘K</kbd>
+                        </button>
                         <button id="zoomSelectionButton" class="btn btn-sm btn-outline-light" disabled>
                             <i class="fas fa-expand me-1"></i>Zoom to selection
                         </button>
@@ -101,7 +105,33 @@
 
             <!-- Map (center pane) -->
             <div id="mapPane" class="col-md-8 map-pane">
-                <div id="map"></div>
+                <div id="map">
+                    <div id="measureHud" class="measure-hud" hidden aria-live="polite" aria-label="Geodesic measurement readout">
+                        <div class="measure-hud-header">
+                            <span class="measure-hud-title"><i class="fas fa-ruler-combined me-1" aria-hidden="true"></i>Measure</span>
+                            <span id="measureHudHint" class="measure-hud-hint">Click map to add points</span>
+                        </div>
+                        <div class="measure-hud-metrics">
+                            <div class="measure-hud-metric">
+                                <span class="measure-hud-label">Distance</span>
+                                <strong id="measureHudDistance">0 m</strong>
+                            </div>
+                            <div class="measure-hud-metric">
+                                <span class="measure-hud-label">Area</span>
+                                <strong id="measureHudArea">—</strong>
+                            </div>
+                            <div class="measure-hud-metric">
+                                <span class="measure-hud-label">Bearing</span>
+                                <strong id="measureHudBearing">—</strong>
+                            </div>
+                        </div>
+                        <div class="measure-hud-actions">
+                            <button type="button" id="measureUndoBtn" class="btn btn-sm btn-outline-light" disabled>Undo Pt</button>
+                            <button type="button" id="measureClearBtn" class="btn btn-sm btn-outline-light" disabled>Clear</button>
+                            <button type="button" id="measureSaveLayerBtn" class="btn btn-sm btn-primary" disabled>Save as Layer</button>
+                        </div>
+                    </div>
+                </div>
                 <section id="desktopAttributeDrawer" class="desktop-attribute-drawer" aria-label="Attributes drawer">
                     <button id="desktopAttributeDrawerToggle" class="desktop-attribute-toggle" type="button" aria-label="Toggle attributes drawer" aria-expanded="false" aria-controls="desktopAttributeDrawerBody">
                         <span id="desktopAttributeToggleLabel" class="desktop-attribute-toggle-label">No layer selected</span>
@@ -213,6 +243,56 @@
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body" id="layerPropertiesBody"></div>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="askTheMapModal" tabindex="-1" aria-labelledby="askTheMapTitle" aria-hidden="true">
+        <div class="modal-dialog modal-lg modal-dialog-scrollable modal-dialog-dark">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="askTheMapTitle">
+                        <i class="fas fa-wand-magic-sparkles me-2 text-info" aria-hidden="true"></i>Ask the Map
+                    </h5>
+                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <p class="small text-muted mb-2">
+                        Describe a multi-step spatial goal in plain English. Spatial Workbench compiles it into an inspectable, editable <code>swb.spatial-expression.v1</code> recipe using your active layers and tool schemas.
+                    </p>
+                    <form id="askTheMapForm" class="d-flex gap-2 mb-3">
+                        <input
+                            type="text"
+                            id="askTheMapInput"
+                            class="form-control bg-dark text-light border-secondary"
+                            placeholder="e.g. buffer selected sites by 300m, dissolve by zone, and color by areaSqm"
+                            autocomplete="off"
+                            required
+                        />
+                        <button type="submit" id="askTheMapGenerateBtn" class="btn btn-info text-dark fw-semibold text-nowrap">
+                            Plan
+                        </button>
+                    </form>
+                    <div id="askTheMapStatus" class="small mb-2" aria-live="polite"></div>
+                    <div id="askTheMapPreview" hidden>
+                        <div id="askTheMapSummary" class="ask-map-summary mb-2"></div>
+                        <ol id="askTheMapStepsList" class="ask-map-steps-list mb-3"></ol>
+                        <div id="askTheMapSymbologyNote" class="small text-info mb-2" hidden></div>
+                        <details class="mb-2">
+                            <summary class="small text-muted" style="cursor:pointer;">Inspect / edit recipe JSON (swb.spatial-expression.v1)</summary>
+                            <textarea id="askTheMapRecipeEditor" class="form-control bg-dark text-light border-secondary font-monospace mt-2" rows="9" spellcheck="false"></textarea>
+                        </details>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" id="askTheMapCopyBtn" class="btn btn-sm btn-outline-light" disabled>
+                        <i class="fas fa-copy me-1" aria-hidden="true"></i>Copy Recipe JSON
+                    </button>
+                    <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+                    <button type="button" id="askTheMapRunBtn" class="btn btn-sm btn-primary" disabled>
+                        <i class="fas fa-play me-1" aria-hidden="true"></i>Run Plan
+                    </button>
+                </div>
             </div>
         </div>
     </div>

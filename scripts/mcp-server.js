@@ -87,6 +87,29 @@ async function runToolPayload(args) {
   };
 }
 
+async function runSpatialExpressionPayload(args) {
+  const runtime = await runtimeManager.getRuntime();
+  const expression = args.expression || {
+    schema: 'swb.spatial-expression.v1',
+    version: args.version ?? 1,
+    state: args.state || {},
+    steps: args.steps || [],
+  };
+  const response = await requestJson(runtime.baseUrl, '/api/expressions/run', {
+    method: 'POST',
+    body: {
+      expression,
+      ...(args.datasetTtlMs !== undefined ? { datasetTtlMs: args.datasetTtlMs } : {}),
+    },
+  });
+
+  return {
+    apiUrl: runtime.baseUrl,
+    statusCode: response.status,
+    ...(response.data || {}),
+  };
+}
+
 function createTextResult(payload, options = {}) {
   return {
     content: [
@@ -224,6 +247,64 @@ server.registerTool(
         {
           ok: false,
           error: error.message || 'Failed to reach the headless API.',
+        },
+        { isError: true }
+      );
+    }
+  }
+);
+
+server.registerTool(
+  'run_spatial_expression',
+  {
+    title: 'Run Spatial Expression Pipeline',
+    description: 'Wrap POST /api/expressions/run and execute a multi-step swb.spatial-expression.v1 pipeline in a single request with $ref chaining and dataset:// handle resolution.',
+    inputSchema: {
+      expression: z.object({
+        schema: z.string().optional(),
+        version: z.number().default(1),
+        state: z.any().default({}),
+        steps: z.array(z.object({
+          id: z.string(),
+          tool: z.string(),
+          params: z.record(z.string(), z.any()).optional(),
+        })),
+      }).optional().describe('Complete swb.spatial-expression.v1 object. Alternatively pass version, state, and steps directly.'),
+      version: z.number().optional().describe('Expression schema version (1).'),
+      state: z.any().optional().describe('Initial Workbench state when not nesting inside expression.'),
+      steps: z.array(z.object({
+        id: z.string(),
+        tool: z.string(),
+        params: z.record(z.string(), z.any()).optional(),
+      })).optional().describe('Ordered pipeline steps with optional $ref references to previous step receipts.'),
+      datasetTtlMs: z.number().optional().describe('Optional TTL in ms for dataset:// outputs produced by steps.'),
+    },
+    outputSchema: {
+      apiUrl: z.string().optional(),
+      statusCode: z.number().optional(),
+      ok: z.boolean(),
+      schema: z.string().optional(),
+      version: z.number().optional(),
+      steps: z.array(z.any()).optional(),
+      receipts: z.record(z.string(), z.any()).optional(),
+      state: z.any().nullable().optional(),
+      failedStep: z.string().optional(),
+      execution: z.any().optional(),
+      error: z.string().optional(),
+      code: z.string().optional(),
+      limit: z.any().optional(),
+    },
+  },
+  async (args) => {
+    try {
+      const payload = await runSpatialExpressionPayload(args);
+      const isError = payload.statusCode >= 400 || payload.ok === false;
+      return createTextResult(payload, { isError });
+    } catch (error) {
+      return createTextResult(
+        {
+          ok: false,
+          error: error.message || 'Failed to reach the headless expressions API.',
         },
         { isError: true }
       );

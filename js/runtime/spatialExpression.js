@@ -121,6 +121,8 @@ const TOOL_HISTORY_DESCRIPTORS = Object.freeze({
   SpatialJoinTool: { tool: 'SpatialJoinTool', primaryInputParam: 'Target Layer', createsLayer: true },
   Dissolve: { tool: 'DissolveTool', primaryInputParam: 'Input Layer', createsLayer: true },
   DissolveTool: { tool: 'DissolveTool', primaryInputParam: 'Input Layer', createsLayer: true },
+  Voronoi: { tool: 'VoronoiTool', primaryInputParam: 'Input Points', createsLayer: true },
+  VoronoiTool: { tool: 'VoronoiTool', primaryInputParam: 'Input Points', createsLayer: true },
   'Random Points': { tool: 'RandomPointsTool', primaryInputParam: 'Polygon', createsLayer: true },
   RandomPointsTool: { tool: 'RandomPointsTool', primaryInputParam: 'Polygon', createsLayer: true },
   'Select by Attribute': { tool: 'SelectByAttributeTool', primaryInputParam: 'Layer', createsLayer: false },

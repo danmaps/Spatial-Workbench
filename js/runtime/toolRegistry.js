@@ -13,6 +13,7 @@ const toolDescriptors = [
   { exportName: 'CompareTool', load: () => require('../tools/CompareTool').CompareTool },
   { exportName: 'SpatialJoinTool', load: () => require('../tools/SpatialJoinTool').SpatialJoinTool },
   { exportName: 'DissolveTool', load: () => require('../tools/DissolveTool').DissolveTool },
+  { exportName: 'VoronoiTool', load: () => require('../tools/VoronoiTool').VoronoiTool },
 ];
 
 function loadToolClass(descriptor) {

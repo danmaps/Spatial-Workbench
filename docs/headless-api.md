@@ -393,6 +393,42 @@ Set `HEADLESS_API_URL` to point the CLI at an already-running server instead of 
 HEADLESS_API_URL=https://workbench.example.com npm run cli -- list
 ```
 
+## Multi-step Spatial Expressions (`POST /api/expressions/run`)
+
+To execute a chained `swb.spatial-expression.v1` pipeline in a single HTTP request (without round-tripping per step), call `POST /api/expressions/run` (or inspect limits/shape via `GET /api/expressions/run`).
+
+Each step runs through the same worker-thread isolation, parameter bounds, feature/vertex/layer limits, and `dataset://` handle resolution as `POST /api/run`. Steps can reference prior receipts using `{ "$ref": "<stepId>.state.added[0].id" }`.
+
+Example request:
+
+```json
+{
+  "schema": "swb.spatial-expression.v1",
+  "version": 1,
+  "state": {
+    "bbox": [-118.5, 33.5, -118.2, 33.8]
+  },
+  "steps": [
+    {
+      "id": "gen",
+      "tool": "RandomPointsTool",
+      "params": { "Points Count": 5, "Inside Polygon": false }
+    },
+    {
+      "id": "buf",
+      "tool": "BufferTool",
+      "params": {
+        "Input Layer": { "$ref": "gen.state.added[0].id" },
+        "Distance": 0.5,
+        "Units": "kilometers"
+      }
+    }
+  ]
+}
+```
+
+Response includes `ok`, `schema`, `version`, `steps` (per-step results), `receipts` (keyed by step id), final `state` (preserving `dataset://` reference mode when input layers use `datasetRef`), `failedStep` on failure, and `execution` timing metadata.
+
 ## Next likely steps
 
 1. extend the demo contract to more tools after the chained `RandomPointsTool -> BufferTool -> ExportTool` flow is stable

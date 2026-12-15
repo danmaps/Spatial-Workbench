@@ -1320,4 +1320,128 @@ describe('/api/run', () => {
       }),
     }));
   });
+
+  test('POST /api/expressions/run executes a chained multi-step pipeline with $ref resolution', async () => {
+    const response = await requestJson(baseUrl, '/api/expressions/run', {
+      method: 'POST',
+      body: {
+        schema: 'swb.spatial-expression.v1',
+        version: 1,
+        state: {
+          bbox: [-118.5, 33.5, -118.2, 33.8],
+        },
+        steps: [
+          {
+            id: 'gen',
+            tool: 'RandomPointsTool',
+            params: { 'Points Count': 4, 'Inside Polygon': false },
+          },
+          {
+            id: 'buf',
+            tool: 'BufferTool',
+            params: {
+              'Input Layer': { $ref: 'gen.state.added[0].id' },
+              Distance: 0.5,
+              Units: 'kilometers',
+            },
+          },
+          {
+            id: 'exp',
+            tool: 'ExportTool',
+            params: {
+              Layer: { $ref: 'buf.state.added[0].id' },
+              Format: 'GeoJSON',
+            },
+          },
+        ],
+      },
+    });
+    const data = response.json();
+
+    expect(response.status).toBe(200);
+    expect(data.ok).toBe(true);
+    expect(data.schema).toBe('swb.spatial-expression.v1');
+    expect(data.steps).toHaveLength(3);
+    expect(data.steps.map((s) => s.id)).toEqual(['gen', 'buf', 'exp']);
+    expect(data.receipts.exp.output.download.data).toContain('"FeatureCollection"');
+    expect(data.execution.stepCount).toBe(3);
+  });
+
+  test('POST /api/expressions/run resolves dataset:// handles across chained steps', async () => {
+    const uploadRes = await requestJson(baseUrl, '/api/datasets', {
+      method: 'POST',
+      headers: { 'x-workbench-owner': 'expr-tester' },
+      body: {
+        name: 'Source Points',
+        geojson: sourcePointsGeojson,
+      },
+    });
+    expect(uploadRes.status).toBe(201);
+    const datasetRef = uploadRes.json().dataset.datasetRef;
+
+    const response = await requestJson(baseUrl, '/api/expressions/run', {
+      method: 'POST',
+      headers: { 'x-workbench-owner': 'expr-tester' },
+      body: {
+        expression: {
+          schema: 'swb.spatial-expression.v1',
+          version: 1,
+          state: {
+            layers: [{ id: 'src-pts', name: 'Source Points', datasetRef }],
+          },
+          steps: [
+            {
+              id: 'buf',
+              tool: 'BufferTool',
+              params: { 'Input Layer': 'src-pts', Distance: 0.25, Units: 'kilometers' },
+            },
+            {
+              id: 'dissolve',
+              tool: 'DissolveTool',
+              params: { 'Input Layer': { $ref: 'buf.state.added[0].id' } },
+            },
+          ],
+        },
+      },
+    });
+    const data = response.json();
+
+    expect(response.status).toBe(200);
+    expect(data.ok).toBe(true);
+    expect(data.steps).toHaveLength(2);
+    expect(data.receipts.buf.execution.datasetHandles.read).toContain(datasetRef);
+    expect(data.receipts.buf.execution.datasetHandles.produced).toHaveLength(1);
+    const bufferedRef = data.receipts.buf.execution.datasetHandles.produced[0].datasetRef;
+    expect(data.receipts.dissolve.execution.datasetHandles.read).toContain(bufferedRef);
+    expect(data.state.layers.every((layer) => typeof layer.datasetRef === 'string')).toBe(true);
+  });
+
+  test('POST /api/expressions/run rejects invalid expressions and enforces step guardrails', async () => {
+    const badRes = await requestJson(baseUrl, '/api/expressions/run', {
+      method: 'POST',
+      body: { version: 2, state: {}, steps: [] },
+    });
+    expect(badRes.status).toBe(400);
+    expect(badRes.json().code).toBe('INVALID_EXPRESSION');
+
+    const limitRes = await requestJson(baseUrl, '/api/expressions/run', {
+      method: 'POST',
+      body: {
+        version: 1,
+        state: { bbox: [-118.5, 33.5, -118.2, 33.8] },
+        steps: [
+          {
+            id: 'too_many',
+            tool: 'RandomPointsTool',
+            params: { 'Points Count': 999999999, 'Inside Polygon': false },
+          },
+        ],
+      },
+    });
+    expect(limitRes.status).toBe(422);
+    const limitData = limitRes.json();
+    expect(limitData.ok).toBe(false);
+    expect(limitData.failedStep).toBe('too_many');
+    expect(limitData.code).toBe('PARAM_LIMIT');
+  });
 });

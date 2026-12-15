@@ -854,5 +854,83 @@
       "mutatesState": true,
       "producesArtifacts": false
     }
+  },
+  {
+    "key": "VoronoiTool",
+    "name": "Voronoi",
+    "description": "Generates Voronoi / Thiessen catchment polygons from point hubs (clipped to an optional boundary) and optionally enriches target points with nearest-hub distance",
+    "headlessSupported": true,
+    "parameters": [
+      {
+        "name": "Input Points",
+        "description": "Point layer of hubs/seeds to partition into Voronoi catchment polygons",
+        "type": "dropdown",
+        "defaultValue": "",
+        "required": true
+      },
+      {
+        "name": "Boundary Layer",
+        "description": "Optional polygon layer to clip Voronoi catchments (defaults to padded bounding box)",
+        "type": "dropdown",
+        "defaultValue": ""
+      },
+      {
+        "name": "Target Points",
+        "description": "Optional point layer to enrich with nearest hub ID and geodesic distance",
+        "type": "dropdown",
+        "defaultValue": ""
+      },
+      {
+        "name": "Bbox Padding (%)",
+        "description": "Padding percentage around point extent when no boundary layer is provided",
+        "type": "number",
+        "defaultValue": 10,
+        "min": 200
+      }
+    ],
+    "execution": {
+      "stateMode": "layers",
+      "inputs": [
+        {
+          "parameter": "Input Points",
+          "kind": "layer",
+          "geometryTypes": [
+            "Point",
+            "MultiPoint"
+          ],
+          "cardinality": "one",
+          "selectionAware": true
+        },
+        {
+          "parameter": "Boundary Layer",
+          "kind": "layer",
+          "geometryTypes": [
+            "Polygon",
+            "MultiPolygon"
+          ],
+          "cardinality": "zero_or_one",
+          "selectionAware": false
+        },
+        {
+          "parameter": "Target Points",
+          "kind": "layer",
+          "geometryTypes": [
+            "Point",
+            "MultiPoint"
+          ],
+          "cardinality": "zero_or_one",
+          "selectionAware": false
+        }
+      ],
+      "outputs": [
+        {
+          "kind": "layer",
+          "operation": "add",
+          "geometryType": "Polygon"
+        }
+      ],
+      "mutatesState": true,
+      "producesArtifacts": false
+    }
   }
 ]

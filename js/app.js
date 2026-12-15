@@ -5,21 +5,37 @@ const toolNames = toolSpecs
     .map((spec) => spec && spec.key)
     .filter((toolKey, index, list) => typeof toolKey === 'string' && toolKey && list.indexOf(toolKey) === index);
 const state = require('./state');
-const { getWorkspacePreferences, renderAISettings } = require('./ui/ai-settings');
+const { getSavedModel, getSavedProvider, getWorkspacePreferences, renderAISettings } = require('./ui/ai-settings');
+const { STORAGE_KEYS } = require('./ai-providers');
 const { getAttributeModel, parseEditedValue } = require('./ui/attribute-view');
 const { initializeDesktopAttributeDrawer } = require('./ui/desktop-attribute-drawer');
 const {
     MAP_INTERACTION_MODES,
     normalizeMapInteractionMode,
+    shouldMeasureForMapInteractionMode,
     shouldOpenPopupForMapInteractionMode,
     shouldSelectForMapInteractionMode,
 } = require('./ui/map-interaction-mode');
+const {
+    buildMeasurementGeoJSON,
+    computeMeasurementMetrics,
+    inspectGeometryHealth,
+} = require('./ui/measure-and-health');
 const { stopLeafletClickPropagation } = require('./ui/leaflet-click');
 const { createStyleLegend, openLayerStyleEditor, closeLayerStyleEditor } = require('./ui/layer-style-editor');
 const { createDrawStyleGuard } = require('./ui/draw-style-guard');
 const { createClearFeatureSelectionButton } = require('./ui/clear-feature-selection');
 const { createHistoryStack, shouldHandleUndoRedoShortcut } = require('./ui/history-stack');
 const { buildShareUrlAsync, decodeWorkspaceShareHashAsync } = require('./ui/workspace-share');
+const { createVectorBasemapLayer, isVectorBasemap } = require('./ui/vector-basemap');
+const {
+    buildAskTheMapPrompts,
+    buildPlannerToolCatalog,
+    buildWorkspaceCatalogForPlanner,
+    formatStepPreviewItems,
+    parseAndValidatePlannerResponse,
+    shouldOpenAskTheMapShortcut,
+} = require('./ui/ask-the-map');
 const {
     getComparisonSummaryMeta,
     getGroupSummaryMeta,
@@ -43,20 +59,52 @@ const BASEMAP_URLS = {
 };
 let activeBasemapTileLayer = null;
 let runtimeCartoKey = '';
+let basemapSwitchGeneration = 0;
 
-function addCartoBasemap(cartoBasemapKey = '', basemapStyle = getWorkspacePreferences().basemap) {
-    runtimeCartoKey = cartoBasemapKey || runtimeCartoKey;
-    const baseUrl = BASEMAP_URLS[basemapStyle] || BASEMAP_URLS.dark_all;
-    const keySuffix = runtimeCartoKey && basemapStyle !== 'osm'
+function mountRasterBasemap(basemapStyle) {
+    const styleKey = BASEMAP_URLS[basemapStyle] ? basemapStyle : 'dark_all';
+    const baseUrl = BASEMAP_URLS[styleKey];
+    const keySuffix = runtimeCartoKey && styleKey !== 'osm'
         ? `?key=${encodeURIComponent(runtimeCartoKey)}`
         : '';
     if (activeBasemapTileLayer && typeof map.removeLayer === 'function') {
         map.removeLayer(activeBasemapTileLayer);
     }
+    const attribution = styleKey === 'osm'
+        ? '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+        : '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>';
     activeBasemapTileLayer = L.tileLayer(`${baseUrl}${keySuffix}`, {
         maxZoom: 18,
-        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+        attribution,
     }).addTo(map);
+}
+
+function addCartoBasemap(cartoBasemapKey = '', basemapStyle = getWorkspacePreferences().basemap) {
+    runtimeCartoKey = cartoBasemapKey || runtimeCartoKey;
+    const generation = ++basemapSwitchGeneration;
+
+    if (isVectorBasemap(basemapStyle)) {
+        createVectorBasemapLayer(basemapStyle, { L })
+            .then((vectorLayer) => {
+                if (generation !== basemapSwitchGeneration) return;
+                if (vectorLayer) {
+                    if (activeBasemapTileLayer && typeof map.removeLayer === 'function') {
+                        map.removeLayer(activeBasemapTileLayer);
+                    }
+                    activeBasemapTileLayer = vectorLayer.addTo(map);
+                } else {
+                    console.warn(`Vector basemap "${basemapStyle}" unavailable (WebGL or MapLibre GL failed); falling back to CARTO Dark Matter.`);
+                    mountRasterBasemap('dark_all');
+                }
+            })
+            .catch(() => {
+                if (generation !== basemapSwitchGeneration) return;
+                mountRasterBasemap('dark_all');
+            });
+        return;
+    }
+
+    mountRasterBasemap(basemapStyle);
 }
 
 fetch('/api/runtime-config')
@@ -69,6 +117,10 @@ map.addLayer(drawnItems);
 
 const selectionHighlights = new L.FeatureGroup();
 map.addLayer(selectionHighlights);
+
+const measureLayerGroup = new L.FeatureGroup();
+map.addLayer(measureLayerGroup);
+let measurePoints = [];
 
 // Set up an array to keep track of layers added to the TOC
 const tocLayers = [];
@@ -604,6 +656,89 @@ function applyMapFeatureSelection(targetLayer, parentLayerId, fallbackIndex = 0,
     closeLayerMenu();
 }
 
+function renderMeasurePreviewAndHud() {
+    if (typeof measureLayerGroup.clearLayers === 'function') {
+        measureLayerGroup.clearLayers();
+    }
+    const hud = document.getElementById('measureHud');
+    const isMeasure = shouldMeasureForMapInteractionMode(activeMapInteractionMode);
+    if (hud) {
+        hud.hidden = !isMeasure;
+    }
+    if (!isMeasure) return;
+
+    const metrics = computeMeasurementMetrics(measurePoints, typeof turf !== 'undefined' ? turf : globalThis.turf);
+    const distEl = document.getElementById('measureHudDistance');
+    const areaEl = document.getElementById('measureHudArea');
+    const bearingEl = document.getElementById('measureHudBearing');
+    const hintEl = document.getElementById('measureHudHint');
+    const undoBtn = document.getElementById('measureUndoBtn');
+    const clearBtn = document.getElementById('measureClearBtn');
+    const saveBtn = document.getElementById('measureSaveLayerBtn');
+
+    if (distEl) distEl.textContent = metrics.formattedDistance;
+    if (areaEl) areaEl.textContent = metrics.formattedArea;
+    if (bearingEl) bearingEl.textContent = metrics.formattedBearing;
+    if (hintEl) {
+        hintEl.textContent = measurePoints.length === 0
+            ? 'Click map to add points'
+            : `${measurePoints.length} pt${measurePoints.length === 1 ? '' : 's'} · click to extend`;
+    }
+    if (undoBtn) undoBtn.disabled = measurePoints.length === 0;
+    if (clearBtn) clearBtn.disabled = measurePoints.length === 0;
+    if (saveBtn) saveBtn.disabled = measurePoints.length < 2;
+
+    if (measurePoints.length >= 3 && typeof L.polygon === 'function') {
+        L.polygon(measurePoints.map(([lng, lat]) => [lat, lng]), {
+            color: '#38bdf8',
+            weight: 2,
+            dashArray: '5, 5',
+            fillColor: '#38bdf8',
+            fillOpacity: 0.14,
+            interactive: false,
+        }).addTo(measureLayerGroup);
+    } else if (measurePoints.length >= 2 && typeof L.polyline === 'function') {
+        L.polyline(measurePoints.map(([lng, lat]) => [lat, lng]), {
+            color: '#38bdf8',
+            weight: 2.5,
+            dashArray: '5, 5',
+            interactive: false,
+        }).addTo(measureLayerGroup);
+    }
+
+    if (typeof L.circleMarker === 'function') {
+        measurePoints.forEach(([lng, lat], idx) => {
+            L.circleMarker([lat, lng], {
+                radius: idx === measurePoints.length - 1 ? 5 : 4,
+                color: '#f8fafc',
+                weight: 1.5,
+                fillColor: '#38bdf8',
+                fillOpacity: 1,
+                interactive: false,
+            }).addTo(measureLayerGroup);
+        });
+    }
+}
+
+function clearMeasureSketch() {
+    measurePoints = [];
+    renderMeasurePreviewAndHud();
+}
+
+function saveMeasureSketchAsLayer() {
+    if (measurePoints.length < 2) return;
+    const gj = buildMeasurementGeoJSON(measurePoints, typeof turf !== 'undefined' ? turf : globalThis.turf);
+    if (!gj) return;
+    const res = state.applyResult({ addGeojson: gj });
+    if (res?.ok) {
+        if (typeof recordHistorySnapshot === 'function') {
+            recordHistorySnapshot('Save measurement layer');
+        }
+        clearMeasureSketch();
+        if (typeof updateGeoJSONView === 'function') updateGeoJSONView();
+    }
+}
+
 function setActiveMapInteractionMode(mode) {
     activeMapInteractionMode = normalizeMapInteractionMode(mode);
     Array.from(document.querySelectorAll('[data-map-interaction-mode]')).forEach((button) => {
@@ -611,6 +746,14 @@ function setActiveMapInteractionMode(mode) {
         button.classList.toggle('is-active', isActive);
         button.setAttribute('aria-pressed', String(isActive));
     });
+    const mapEl = document.getElementById('map');
+    if (mapEl) {
+        mapEl.style.cursor = shouldMeasureForMapInteractionMode(activeMapInteractionMode) ? 'crosshair' : '';
+    }
+    if (!shouldMeasureForMapInteractionMode(activeMapInteractionMode)) {
+        measurePoints = [];
+    }
+    renderMeasurePreviewAndHud();
 }
 
 function addSelectionHighlightFeature(feature, geometryType, isActive) {
@@ -977,6 +1120,25 @@ function openLayerProperties(layerOrId) {
         geometryRows.push(['Bounds', info.bounds.toBBoxString ? info.bounds.toBBoxString() : 'Available']);
     }
 
+    const layerObjForHealth = state.getLayer(info.id);
+    const layerGeojsonForHealth = layerObjForHealth && typeof layerObjForHealth.toGeoJSON === 'function'
+        ? layerObjForHealth.toGeoJSON()
+        : null;
+    const health = inspectGeometryHealth(layerGeojsonForHealth, typeof turf !== 'undefined' ? turf : globalThis.turf);
+    const healthBadgeLabel = health.status === 'healthy'
+        ? 'Healthy'
+        : (health.status === 'warning' ? 'Warnings' : 'Issues Found');
+    const healthRows = [
+        ['Status', `<span class="geometry-health-badge is-${health.status}">${healthBadgeLabel}</span>`],
+        ['Self-Intersections', `${health.selfIntersectionCount}`],
+        ['Unclosed Rings', `${health.unclosedRingCount}`],
+        ['Null Geometries', `${health.nullGeometryCount}`],
+        ['Out-of-Range WGS84 Coords', `${health.outOfRangeCoordCount}`],
+    ];
+    const healthIssuesHtml = health.issues.length
+        ? `<ul class="properties-warnings mt-2">${health.issues.slice(0, 8).map((issue) => `<li>${escapeHtml(issue.message)}</li>`).join('')}</ul>`
+        : '';
+
     const history = info.provenance?.history || info.history || [];
     const historyList = history.length
         ? `<ol class="properties-history">${history.map((entry) => `<li><strong>${entry.name || 'Unknown step'}</strong>${entry.timestamp ? ` <span class="text-muted">${entry.timestamp}</span>` : ''}${entry.parentLayerId ? `<div class="properties-note">from ${entry.parentLayerId}</div>` : ''}</li>`).join('')}</ol>`
@@ -1053,6 +1215,11 @@ function openLayerProperties(layerOrId) {
         <section class="properties-section">
             <h6>Geometry</h6>
             ${renderKeyValueTable(geometryRows, 'No geometry details available.')}
+        </section>
+        <section class="properties-section">
+            <h6>Geometry Health</h6>
+            ${renderKeyValueTable(healthRows, 'No health checks available.')}
+            ${healthIssuesHtml}
         </section>
         ${comparisonSectionHtml}
         <section class="properties-section">
@@ -1803,6 +1970,249 @@ map.on('layeradd', function (e) {
 });
 
 // Load tools dynamically and store them in the loadedTools object
+let activePlannedWorkflow = null;
+
+function openAskTheMapModal() {
+    const modalEl = document.getElementById('askTheMapModal');
+    if (!modalEl) return;
+    if (typeof bootstrap !== 'undefined' && bootstrap.Modal) {
+        const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+        modal.show();
+    } else {
+        modalEl.classList.add('show');
+        modalEl.style.display = 'block';
+    }
+    const inputEl = document.getElementById('askTheMapInput');
+    if (inputEl) {
+        setTimeout(() => inputEl.focus(), 120);
+    }
+}
+
+function renderAskTheMapPlanPreview(plan) {
+    const previewEl = document.getElementById('askTheMapPreview');
+    const summaryEl = document.getElementById('askTheMapSummary');
+    const stepsEl = document.getElementById('askTheMapStepsList');
+    const symEl = document.getElementById('askTheMapSymbologyNote');
+    const editorEl = document.getElementById('askTheMapRecipeEditor');
+    const runBtn = document.getElementById('askTheMapRunBtn');
+    const copyBtn = document.getElementById('askTheMapCopyBtn');
+
+    if (!plan) {
+        if (previewEl) previewEl.hidden = true;
+        if (runBtn) runBtn.disabled = true;
+        if (copyBtn) copyBtn.disabled = true;
+        return;
+    }
+
+    if (previewEl) previewEl.hidden = false;
+    if (summaryEl) summaryEl.textContent = plan.summary;
+    if (stepsEl) {
+        const items = formatStepPreviewItems(plan.expression);
+        stepsEl.innerHTML = items.map((item) => `
+            <li class="ask-map-step-item">
+                <div><span class="ask-map-step-tool">${escapeHtml(item.tool)}</span> <span class="text-muted">(${escapeHtml(item.id)})</span></div>
+                <div class="text-light mt-1">${item.paramPairs.map((pair) => pair.includes('$ref(') ? `<span class="ask-map-ref-badge">${escapeHtml(pair)}</span>` : escapeHtml(pair)).join(' · ') || 'No parameters'}</div>
+            </li>
+        `).join('');
+    }
+    if (symEl) {
+        if (plan.symbology) {
+            symEl.hidden = false;
+            symEl.textContent = `Symbology (swb.style.v1): ${plan.symbology.mode || 'single'}${plan.symbology.field ? ` by "${plan.symbology.field}"` : ''}${plan.symbology.palette ? ` (${plan.symbology.palette})` : ''}`;
+        } else {
+            symEl.hidden = true;
+        }
+    }
+    if (editorEl) {
+        editorEl.value = JSON.stringify(plan.expression, null, 2);
+    }
+    if (runBtn) runBtn.disabled = false;
+    if (copyBtn) copyBtn.disabled = false;
+}
+
+async function generateAskTheMapPlan(promptText) {
+    const statusEl = document.getElementById('askTheMapStatus');
+    const generateBtn = document.getElementById('askTheMapGenerateBtn');
+    const trimmed = String(promptText || '').trim();
+    if (!trimmed) return;
+
+    if (statusEl) {
+        statusEl.className = 'small mb-2 text-info';
+        statusEl.textContent = 'Planning workflow against active layers and tool schemas...';
+    }
+    if (generateBtn) generateBtn.disabled = true;
+
+    try {
+        const listed = state.listLayers();
+        const catalogLayers = listed.map((entry) => {
+            const layerObj = state.getLayer(entry.id);
+            const geojson = layerObj && typeof layerObj.toGeoJSON === 'function' ? layerObj.toGeoJSON() : null;
+            return {
+                id: entry.id,
+                label: entry.label,
+                geometryType: entry.geometryType,
+                geojson,
+            };
+        });
+        const workspaceCatalog = buildWorkspaceCatalogForPlanner({
+            layers: catalogLayers,
+            activeLayerId: state.getActiveLayerId(),
+            selectedFeatureIds: state.getSelectedFeatureIds ? state.getSelectedFeatureIds() : [],
+        });
+        const toolCatalog = buildPlannerToolCatalog(toolSpecs);
+        const { systemPrompt, userPrompt } = buildAskTheMapPrompts({
+            userPrompt: trimmed,
+            workspaceCatalog,
+            toolCatalog,
+        });
+
+        const provider = getSavedProvider();
+        const model = getSavedModel(provider);
+        const apiKey = typeof localStorage !== 'undefined' ? (localStorage.getItem(STORAGE_KEYS.apiKey) || '') : '';
+        const headers = { 'Content-Type': 'application/json' };
+        if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+        const response = await fetch('/api/ai_structured', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+                systemPrompt,
+                userPrompt,
+                provider,
+                model,
+                temperature: 0.1,
+                maxTokens: 1600,
+            }),
+        });
+        const payload = await response.json();
+        if (!response.ok || payload?.ok === false) {
+            throw new Error(payload?.error || `Planner request failed (${response.status})`);
+        }
+
+        const validated = parseAndValidatePlannerResponse(payload, {
+            allowedToolKeys: toolCatalog.map((t) => t.key),
+        });
+        if (!validated.ok) {
+            throw new Error(validated.error);
+        }
+
+        activePlannedWorkflow = validated;
+        renderAskTheMapPlanPreview(validated);
+        if (statusEl) {
+            statusEl.className = 'small mb-2 text-success';
+            statusEl.textContent = `Plan ready (${validated.expression.steps.length} step${validated.expression.steps.length === 1 ? '' : 's'}). Review or edit JSON, then click Run Plan.`;
+        }
+    } catch (error) {
+        activePlannedWorkflow = null;
+        renderAskTheMapPlanPreview(null);
+        if (statusEl) {
+            statusEl.className = 'small mb-2 text-danger';
+            statusEl.textContent = error.message || 'Failed to generate workflow plan.';
+        }
+    } finally {
+        if (generateBtn) generateBtn.disabled = false;
+    }
+}
+
+async function runAskTheMapPlan() {
+    if (!activePlannedWorkflow) return;
+    const statusEl = document.getElementById('askTheMapStatus');
+    const editorEl = document.getElementById('askTheMapRecipeEditor');
+    const runBtn = document.getElementById('askTheMapRunBtn');
+
+    let expressionToRun = activePlannedWorkflow.expression;
+    if (editorEl && editorEl.value.trim()) {
+        try {
+            const edited = JSON.parse(editorEl.value);
+            const revalidated = parseAndValidatePlannerResponse({ expression: edited }, {
+                allowedToolKeys: buildPlannerToolCatalog(toolSpecs).map((t) => t.key),
+            });
+            if (!revalidated.ok) {
+                throw new Error(revalidated.error);
+            }
+            expressionToRun = revalidated.expression;
+        } catch (err) {
+            if (statusEl) {
+                statusEl.className = 'small mb-2 text-danger';
+                statusEl.textContent = `Invalid recipe JSON: ${err.message}`;
+            }
+            return;
+        }
+    }
+
+    if (runBtn) runBtn.disabled = true;
+    if (statusEl) {
+        statusEl.className = 'small mb-2 text-info';
+        statusEl.textContent = 'Running planned workflow...';
+    }
+
+    try {
+        let lastAddedLayerId = null;
+        const replayResult = await replayToolHistory({
+            expression: expressionToRun,
+            execute: async ({ tool: toolKey, params }) => {
+                const toolInstance = Object.values(loadedTools).find((t) => t?.constructor?.name === toolKey || t?.name === toolKey);
+                if (!toolInstance) {
+                    return { ok: false, error: `Tool not loaded: ${toolKey}` };
+                }
+                const out = await toolInstance.run(params, {
+                    state: state.getState(),
+                    getLayer: state.getLayer,
+                    listLayers: state.listLayers,
+                    applyResult: state.applyResult,
+                    setSelectedFeatureIds: state.setSelectedFeatureIds,
+                });
+                const addedIds = Array.isArray(out?.added) ? out.added : [];
+                if (addedIds.length) {
+                    lastAddedLayerId = addedIds[addedIds.length - 1];
+                }
+                return {
+                    ok: out !== false && toolInstance.getStatus()?.code === 0,
+                    output: out || null,
+                    state: {
+                        added: addedIds.map((id) => ({ id })),
+                    },
+                };
+            },
+        });
+
+        if (!replayResult.ok) {
+            throw new Error(`Step "${replayResult.failedStep || 'unknown'}" failed during execution.`);
+        }
+
+        if (activePlannedWorkflow.symbology && lastAddedLayerId && typeof state.setLayerSymbology === 'function') {
+            try {
+                state.setLayerSymbology(lastAddedLayerId, activePlannedWorkflow.symbology);
+            } catch (_) {
+                // Keep output layer even if optional symbology could not be applied
+            }
+        }
+
+        if (typeof recordHistorySnapshot === 'function') {
+            recordHistorySnapshot('Ask the Map workflow');
+        }
+        if (typeof updateGeoJSONView === 'function') {
+            updateGeoJSONView();
+        }
+        if (statusEl) {
+            statusEl.className = 'small mb-2 text-success';
+            statusEl.textContent = `Completed ${replayResult.steps.length} step(s).`;
+        }
+        const modalEl = document.getElementById('askTheMapModal');
+        if (modalEl && typeof bootstrap !== 'undefined' && bootstrap.Modal) {
+            const modal = bootstrap.Modal.getInstance(modalEl);
+            if (modal) modal.hide();
+        }
+    } catch (error) {
+        if (statusEl) {
+            statusEl.className = 'small mb-2 text-danger';
+            statusEl.textContent = error.message || 'Workflow execution failed.';
+        }
+    } finally {
+        if (runBtn) runBtn.disabled = false;
+    }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
     for (const tool of instantiateTools()) {
         loadedTools[tool.constructor.name] = tool;
@@ -1843,12 +2253,80 @@ document.addEventListener('DOMContentLoaded', () => {
         shareWorkspaceButton.addEventListener('click', () => shareCurrentWorkspace());
     }
 
+    const askTheMapButton = document.getElementById('askTheMapButton');
+    if (askTheMapButton) {
+        askTheMapButton.addEventListener('click', () => openAskTheMapModal());
+    }
+    const askTheMapForm = document.getElementById('askTheMapForm');
+    if (askTheMapForm) {
+        askTheMapForm.addEventListener('submit', (event) => {
+            event.preventDefault();
+            const inputEl = document.getElementById('askTheMapInput');
+            generateAskTheMapPlan(inputEl ? inputEl.value : '');
+        });
+    }
+    const askTheMapRunBtn = document.getElementById('askTheMapRunBtn');
+    if (askTheMapRunBtn) {
+        askTheMapRunBtn.addEventListener('click', () => runAskTheMapPlan());
+    }
+    const askTheMapCopyBtn = document.getElementById('askTheMapCopyBtn');
+    if (askTheMapCopyBtn) {
+        askTheMapCopyBtn.addEventListener('click', async () => {
+            const editorEl = document.getElementById('askTheMapRecipeEditor');
+            const statusEl = document.getElementById('askTheMapStatus');
+            const jsonText = editorEl?.value || (activePlannedWorkflow ? JSON.stringify(activePlannedWorkflow.expression, null, 2) : '');
+            if (!jsonText) return;
+            try {
+                if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                    await navigator.clipboard.writeText(jsonText);
+                }
+                if (statusEl) {
+                    statusEl.className = 'small mb-2 text-success';
+                    statusEl.textContent = 'Recipe JSON copied to clipboard.';
+                }
+            } catch (_) {
+                if (statusEl) {
+                    statusEl.className = 'small mb-2 text-warning';
+                    statusEl.textContent = 'Copy from the editable JSON box above.';
+                }
+            }
+        });
+    }
+
     Array.from(document.querySelectorAll('[data-map-interaction-mode]')).forEach((button) => {
         button.addEventListener('click', () => {
             setActiveMapInteractionMode(button.dataset.mapInteractionMode);
         });
     });
     setActiveMapInteractionMode(activeMapInteractionMode);
+
+    const measureHud = document.getElementById('measureHud');
+    if (measureHud && L.DomEvent && typeof L.DomEvent.disableClickPropagation === 'function') {
+        L.DomEvent.disableClickPropagation(measureHud);
+    }
+    const measureUndoBtn = document.getElementById('measureUndoBtn');
+    if (measureUndoBtn) {
+        measureUndoBtn.addEventListener('click', () => {
+            measurePoints.pop();
+            renderMeasurePreviewAndHud();
+        });
+    }
+    const measureClearBtn = document.getElementById('measureClearBtn');
+    if (measureClearBtn) {
+        measureClearBtn.addEventListener('click', () => clearMeasureSketch());
+    }
+    const measureSaveLayerBtn = document.getElementById('measureSaveLayerBtn');
+    if (measureSaveLayerBtn) {
+        measureSaveLayerBtn.addEventListener('click', () => saveMeasureSketchAsLayer());
+    }
+    if (map && typeof map.on === 'function') {
+        map.on('click', (e) => {
+            if (!shouldMeasureForMapInteractionMode(activeMapInteractionMode)) return;
+            if (!e?.latlng) return;
+            measurePoints.push([Number(e.latlng.lng), Number(e.latlng.lat)]);
+            renderMeasurePreviewAndHud();
+        });
+    }
 
     const handleAttributeLayerChange = (event) => {
         setActiveAttributeLayerId(event.target.value || null);
@@ -1935,6 +2413,11 @@ document.addEventListener('click', (event) => {
 document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
         closeLayerMenu();
+        return;
+    }
+    if (shouldOpenAskTheMapShortcut(event)) {
+        event.preventDefault();
+        openAskTheMapModal();
         return;
     }
     const action = shouldHandleUndoRedoShortcut(event);

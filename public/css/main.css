@@ -1536,3 +1536,142 @@ input[type="number"]:focus, input[type="text"]:focus, select:focus {
     color: #34d399;
     margin-left: auto;
 }
+
+/* Measure HUD & Geometry Health (#178) */
+.measure-hud {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    z-index: 1000;
+    min-width: 260px;
+    max-width: 340px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.92);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    backdrop-filter: blur(8px);
+    color: #f8fafc;
+    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.4);
+    font-size: 12px;
+}
+
+.measure-hud-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.measure-hud-title {
+    font-weight: 600;
+    color: #38bdf8;
+}
+
+.measure-hud-hint {
+    font-size: 11px;
+    color: #94a3b8;
+}
+
+.measure-hud-metrics {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 4px;
+    margin-bottom: 10px;
+}
+
+.measure-hud-metric {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+}
+
+.measure-hud-label {
+    color: #94a3b8;
+}
+
+.measure-hud-actions {
+    display: flex;
+    gap: 6px;
+    justify-content: flex-end;
+}
+
+.measure-hud-actions .btn {
+    font-size: 11px;
+    padding: 3px 8px;
+}
+
+.geometry-health-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.geometry-health-badge.is-healthy {
+    background: rgba(16, 185, 129, 0.18);
+    color: #34d399;
+}
+
+.geometry-health-badge.is-warning {
+    background: rgba(245, 158, 11, 0.18);
+    color: #fbbf24;
+}
+
+.geometry-health-badge.is-error {
+    background: rgba(239, 68, 68, 0.2);
+    color: #f87171;
+}
+
+/* Ask the Map Cmd+K Planner (#176) */
+.ask-map-kbd {
+    font-size: 10px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.12);
+    color: inherit;
+    margin-left: 4px;
+}
+
+.ask-map-summary {
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    color: #e0f2fe;
+    font-size: 13px;
+}
+
+.ask-map-steps-list {
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.ask-map-step-item {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    font-size: 12px;
+}
+
+.ask-map-step-tool {
+    font-weight: 600;
+    color: #7dd3fc;
+}
+
+.ask-map-ref-badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(168, 85, 247, 0.22);
+    color: #d8b4fe;
+    font-family: monospace;
+    font-size: 11px;
+}

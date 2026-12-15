@@ -23,6 +23,12 @@ const { runToolInWorker, getActiveWorkerCount } = require('./js/runtime/workerEx
 const { createSpatialSession, normalizeSpatialRequest, SPATIAL_METADATA } = require('./js/spatial');
 const { createInMemoryDatasetStore, formatDatasetRef, parseDatasetRef } = require('./js/runtime/datasetStore');
 const { getInputLayerIds } = require('./js/runtime/executionSpec');
+const {
+  DEFAULT_MAX_BYTES: DEFAULT_MAX_EXPRESSION_BYTES,
+  DEFAULT_MAX_STEPS: DEFAULT_MAX_EXPRESSION_STEPS,
+  runExpression,
+  validateExpression,
+} = require('./js/runtime/spatialExpression');
 const { CONTRACT_VERSION } = require('./js/components/contracts');
 const { OPENUI_COMPONENT_CATALOG, OPENUI_ROOT_LAYOUTS, generateOpenUISystemPrompt } = require('./js/components/adapters/openui');
 const { PROTOTYPE_OPENUI_EXPRESSIONS, PROTOTYPE_STUDY_SITES_FIXTURE } = require('./js/components/prototype');
@@ -116,6 +122,9 @@ const apiRunLimiter = rateLimit
   : (req, res, next) => next();
 
 app.use('/api/run', (req, res, next) => (
+  req.method === 'POST' ? apiRunLimiter(req, res, next) : next()
+));
+app.use('/api/expressions/run', (req, res, next) => (
   req.method === 'POST' ? apiRunLimiter(req, res, next) : next()
 ));
 
@@ -750,94 +759,216 @@ app.get('/api/run', (_req, res) => {
   });
 });
 
+function getWorkloadLimits() {
+  return {
+    maxLayers: getEnvInt('MAX_LAYERS', DEFAULT_MAX_LAYERS),
+    maxFeatures: getEnvInt('MAX_FEATURES', DEFAULT_MAX_FEATURES),
+    maxVertices: getEnvInt('MAX_VERTICES', DEFAULT_MAX_VERTICES),
+    toolTimeoutMs: getEnvInt('TOOL_TIMEOUT_MS', DEFAULT_TOOL_TIMEOUT_MS),
+    maxConcurrentRuns: getEnvInt('MAX_CONCURRENT_RUNS', DEFAULT_MAX_CONCURRENT_RUNS),
+    maxRandomPoints: getEnvInt('MAX_RANDOM_POINTS', DEFAULT_MAX_RANDOM_POINTS),
+    maxBufferDistance: getEnvInt('MAX_BUFFER_DISTANCE', DEFAULT_MAX_BUFFER_DISTANCE),
+    maxExpressionSteps: getEnvInt('MAX_EXPRESSION_STEPS', DEFAULT_MAX_EXPRESSION_STEPS),
+    maxExpressionBytes: getEnvInt('MAX_EXPRESSION_BYTES', DEFAULT_MAX_EXPRESSION_BYTES),
+  };
+}
+
+function createApiError(statusCode, payload) {
+  const err = new Error(payload?.error || 'Request failed');
+  err.statusCode = statusCode;
+  err.payload = payload;
+  if (payload?.code) err.code = payload.code;
+  if (payload?.limit !== undefined) err.limit = payload.limit;
+  if (payload?.details) err.details = payload.details;
+  return err;
+}
+
+async function executeGuardedToolRequest({
+  toolKey,
+  params,
+  rawState,
+  ownerId,
+  datasetTtlMs,
+  limits = getWorkloadLimits(),
+}) {
+  if (getActiveWorkerCount() >= limits.maxConcurrentRuns) {
+    throw createApiError(503, {
+      ok: false,
+      error: 'Server capacity reached. Too many concurrent spatial requests — try again shortly.',
+      code: 'CONCURRENCY_LIMIT',
+      limit: limits.maxConcurrentRuns,
+    });
+  }
+
+  const requestLayers = Array.isArray(rawState?.layers) ? rawState.layers : [];
+  if (requestLayers.length > limits.maxLayers) {
+    throw createApiError(422, {
+      ok: false,
+      error: `Request exceeds the maximum allowed layer count of ${limits.maxLayers}.`,
+      code: 'LAYER_LIMIT',
+      limit: limits.maxLayers,
+      received: requestLayers.length,
+    });
+  }
+
+  // Tool-specific parameter bounds — checked before any expensive work.
+  if (toolKey === 'RandomPointsTool') {
+    const rawCount = params?.['Points Count'];
+    const requestedCount = parseStrictNumber(rawCount);
+    if (rawCount !== undefined && (requestedCount === null || !Number.isInteger(requestedCount) || requestedCount <= 0)) {
+      throw createApiError(422, {
+        ok: false,
+        error: 'RandomPointsTool: "Points Count" must be a finite positive integer.',
+        code: 'PARAM_INVALID',
+        param: 'Points Count',
+        limit: limits.maxRandomPoints,
+        received: rawCount,
+      });
+    }
+    if (requestedCount > limits.maxRandomPoints) {
+      throw createApiError(422, {
+        ok: false,
+        error: `RandomPointsTool: "Points Count" (${requestedCount}) exceeds the maximum of ${limits.maxRandomPoints}.`,
+        code: 'PARAM_LIMIT',
+        param: 'Points Count',
+        limit: limits.maxRandomPoints,
+        received: requestedCount,
+      });
+    }
+  }
+  if (toolKey === 'BufferTool') {
+    const rawDistance = params?.['Distance'];
+    const requestedDistance = parseStrictNumber(rawDistance);
+    if (rawDistance !== undefined && requestedDistance === null) {
+      throw createApiError(422, {
+        ok: false,
+        error: 'BufferTool: "Distance" must be a finite number.',
+        code: 'PARAM_INVALID',
+        param: 'Distance',
+        limit: limits.maxBufferDistance,
+        received: rawDistance,
+      });
+    }
+    if (Math.abs(requestedDistance) > limits.maxBufferDistance) {
+      throw createApiError(422, {
+        ok: false,
+        error: `BufferTool: "Distance" (${requestedDistance}) exceeds the maximum absolute value of ${limits.maxBufferDistance}.`,
+        code: 'PARAM_LIMIT',
+        param: 'Distance',
+        limit: limits.maxBufferDistance,
+        received: requestedDistance,
+      });
+    }
+  }
+
+  let resolvedState;
+  let resolvedDatasetInputs = [];
+  try {
+    const resolved = resolveDatasetStateReferences(rawState, ownerId);
+    resolvedState = resolved.state;
+    resolvedDatasetInputs = resolved.resolvedInputs;
+  } catch (error) {
+    throw createApiError(error.statusCode || 500, {
+      ok: false,
+      error: error.message || 'Failed to resolve dataset references.',
+      ...(error.details ? { details: error.details } : {}),
+    });
+  }
+
+  const spatialRequest = normalizeSpatialRequest({
+    toolKey,
+    state: resolvedState,
+  });
+  const spatial = createSpatialSession(spatialRequest.warnings);
+
+  if (!spatialRequest.ok) {
+    throw createApiError(400, {
+      ok: false,
+      error: 'Invalid spatial input.',
+      validation: spatialRequest.validation,
+      spatial: spatial.toJSON(),
+    });
+  }
+
+  const executionState = spatialRequest.state;
+  const resolvedLayers = Array.isArray(executionState?.layers) ? executionState.layers : [];
+  const totalFeatures = executionState?.featureCollection
+    ? countGeojsonFeatures(executionState.featureCollection)
+    : resolvedLayers.reduce((sum, l) => sum + countGeojsonFeatures(l?.geojson), 0);
+  if (totalFeatures > limits.maxFeatures) {
+    throw createApiError(422, {
+      ok: false,
+      error: `Request exceeds the maximum allowed feature count of ${limits.maxFeatures}.`,
+      code: 'FEATURE_LIMIT',
+      limit: limits.maxFeatures,
+      received: totalFeatures,
+    });
+  }
+
+  const totalVertices = executionState?.featureCollection
+    ? countGeojsonVertices(executionState.featureCollection)
+    : countLayersVertices(resolvedLayers);
+  if (totalVertices > limits.maxVertices) {
+    throw createApiError(422, {
+      ok: false,
+      error: `Request exceeds the maximum allowed vertex/coordinate count of ${limits.maxVertices}.`,
+      code: 'VERTEX_LIMIT',
+      limit: limits.maxVertices,
+      received: totalVertices,
+    });
+  }
+
+  const startedAt = new Date();
+  const execution = await runToolInWorker({
+    toolKey,
+    params,
+    state: spatialRequest.state,
+    spatialWarnings: spatial.getWarnings(),
+    timeoutMs: limits.toolTimeoutMs,
+    maxConcurrentRuns: limits.maxConcurrentRuns,
+  });
+  const rawResult = execution.result;
+  spatial.addWarnings(execution.spatialWarnings);
+  const finishedAt = new Date();
+  const referenceResponse = buildReferenceResponseState({
+    requestState: rawState,
+    responseState: rawResult.state,
+    ownerId,
+    datasetTtlMs,
+  });
+  const result = {
+    ...rawResult,
+    state: referenceResponse.state,
+  };
+  const toolSpec = getHeadlessToolCatalog().find((tool) => tool.key === toolKey);
+  const toolInputLayerIds = new Set(getInputLayerIds(toolSpec, params));
+  const readDatasetHandles = resolvedDatasetInputs
+    .filter((entry) => toolInputLayerIds.size === 0 || toolInputLayerIds.has(entry.layerId))
+    .map((entry) => entry.datasetRef)
+    .filter(Boolean);
+
+  return {
+    ...result,
+    spatial: spatial.toJSON(),
+    execution: buildExecutionReceipt({
+      toolSpec,
+      params,
+      requestState: spatialRequest.state,
+      result: rawResult,
+      startedAt,
+      finishedAt,
+      datasetHandles: {
+        read: [...new Set(readDatasetHandles)],
+        produced: referenceResponse.producedOutputs,
+        expired: [],
+      },
+    }),
+  };
+}
+
 app.post('/api/run', async (req, res) => {
   try {
-    // -----------------------------------------------------------------------
-    // Workload guardrails
-    // -----------------------------------------------------------------------
-    const maxLayers = getEnvInt('MAX_LAYERS', DEFAULT_MAX_LAYERS);
-    const maxFeatures = getEnvInt('MAX_FEATURES', DEFAULT_MAX_FEATURES);
-    const maxVertices = getEnvInt('MAX_VERTICES', DEFAULT_MAX_VERTICES);
-    const toolTimeoutMs = getEnvInt('TOOL_TIMEOUT_MS', DEFAULT_TOOL_TIMEOUT_MS);
-    const maxConcurrentRuns = getEnvInt('MAX_CONCURRENT_RUNS', DEFAULT_MAX_CONCURRENT_RUNS);
-
-    if (getActiveWorkerCount() >= maxConcurrentRuns) {
-      return res.status(503).json({
-        ok: false,
-        error: 'Server capacity reached. Too many concurrent spatial requests — try again shortly.',
-        code: 'CONCURRENCY_LIMIT',
-        limit: maxConcurrentRuns,
-      });
-    }
-
     const body = req.body || {};
-
-    const requestLayers = Array.isArray(body.state?.layers) ? body.state.layers : [];
-    if (requestLayers.length > maxLayers) {
-      return res.status(422).json({
-        ok: false,
-        error: `Request exceeds the maximum allowed layer count of ${maxLayers}.`,
-        code: 'LAYER_LIMIT',
-        limit: maxLayers,
-        received: requestLayers.length,
-      });
-    }
-
-    // Tool-specific parameter bounds — checked before any expensive work.
-    // Parse strictly here so values such as "10foo", Infinity, and NaN cannot
-    // bypass the limit checks and reach an expensive tool execution.
-    const toolKey = body.tool;
-    if (toolKey === 'RandomPointsTool') {
-      const maxRandomPoints = getEnvInt('MAX_RANDOM_POINTS', DEFAULT_MAX_RANDOM_POINTS);
-      const rawCount = body.params?.['Points Count'];
-      const requestedCount = parseStrictNumber(rawCount);
-      if (rawCount !== undefined && (requestedCount === null || !Number.isInteger(requestedCount) || requestedCount <= 0)) {
-        return invalidParameterResponse(
-          res,
-          'Points Count',
-          rawCount,
-          'RandomPointsTool: "Points Count" must be a finite positive integer.',
-          maxRandomPoints,
-        );
-      }
-      if (requestedCount > maxRandomPoints) {
-        return res.status(422).json({
-          ok: false,
-          error: `RandomPointsTool: "Points Count" (${requestedCount}) exceeds the maximum of ${maxRandomPoints}.`,
-          code: 'PARAM_LIMIT',
-          param: 'Points Count',
-          limit: maxRandomPoints,
-          received: requestedCount,
-        });
-      }
-    }
-    if (toolKey === 'BufferTool') {
-      const maxBufferDistance = getEnvInt('MAX_BUFFER_DISTANCE', DEFAULT_MAX_BUFFER_DISTANCE);
-      const rawDistance = body.params?.['Distance'];
-      const requestedDistance = parseStrictNumber(rawDistance);
-      if (rawDistance !== undefined && requestedDistance === null) {
-        return invalidParameterResponse(
-          res,
-          'Distance',
-          rawDistance,
-          'BufferTool: "Distance" must be a finite number.',
-          maxBufferDistance,
-        );
-      }
-      if (Math.abs(requestedDistance) > maxBufferDistance) {
-        return res.status(422).json({
-          ok: false,
-          error: `BufferTool: "Distance" (${requestedDistance}) exceeds the maximum absolute value of ${maxBufferDistance}.`,
-          code: 'PARAM_LIMIT',
-          param: 'Distance',
-          limit: maxBufferDistance,
-          received: requestedDistance,
-        });
-      }
-    }
-
-    // -----------------------------------------------------------------------
-
     const ownerId = getDatasetOwnerId(req);
     const datasetTtlMs = getDatasetTtlMs(body.datasetTtlMs);
     if (body.datasetTtlMs !== undefined && datasetTtlMs === null) {
@@ -847,117 +978,18 @@ app.post('/api/run', async (req, res) => {
       });
     }
 
-    let resolvedState;
-    let resolvedDatasetInputs = [];
-    try {
-      const resolved = resolveDatasetStateReferences(body.state, ownerId);
-      resolvedState = resolved.state;
-      resolvedDatasetInputs = resolved.resolvedInputs;
-    } catch (error) {
-      return res.status(error.statusCode || 500).json({
-        ok: false,
-        error: error.message || 'Failed to resolve dataset references.',
-        ...(error.details ? { details: error.details } : {}),
-      });
-    }
-
-    // Normalize and validate before counting so guardrails apply to the actual
-    // execution input. This also keeps featureCollection-mode tools from being
-    // charged for unrelated layer-state data in the same request.
-    const spatialRequest = normalizeSpatialRequest({
-      toolKey: body.tool,
-      state: resolvedState,
-    });
-    const spatial = createSpatialSession(spatialRequest.warnings);
-
-    if (!spatialRequest.ok) {
-      return res.status(400).json({
-        ok: false,
-        error: 'Invalid spatial input.',
-        validation: spatialRequest.validation,
-        spatial: spatial.toJSON(),
-      });
-    }
-
-    const executionState = spatialRequest.state;
-    const resolvedLayers = Array.isArray(executionState?.layers) ? executionState.layers : [];
-    const totalFeatures = executionState?.featureCollection
-      ? countGeojsonFeatures(executionState.featureCollection)
-      : resolvedLayers.reduce((sum, l) => sum + countGeojsonFeatures(l?.geojson), 0);
-    if (totalFeatures > maxFeatures) {
-      return res.status(422).json({
-        ok: false,
-        error: `Request exceeds the maximum allowed feature count of ${maxFeatures}.`,
-        code: 'FEATURE_LIMIT',
-        limit: maxFeatures,
-        received: totalFeatures,
-      });
-    }
-
-    const totalVertices = executionState?.featureCollection
-      ? countGeojsonVertices(executionState.featureCollection)
-      : countLayersVertices(resolvedLayers);
-    if (totalVertices > maxVertices) {
-      return res.status(422).json({
-        ok: false,
-        error: `Request exceeds the maximum allowed vertex/coordinate count of ${maxVertices}.`,
-        code: 'VERTEX_LIMIT',
-        limit: maxVertices,
-        received: totalVertices,
-      });
-    }
-
-    const startedAt = new Date();
-    // Execution runs in a worker thread so the deadline is enforceable: on
-    // timeout the worker is terminated, which stops synchronous geometry work
-    // instead of leaving it blocking the process. Concurrency is accounted by
-    // live workers, released exactly once when the thread exits.
-    const execution = await runToolInWorker({
+    const responsePayload = await executeGuardedToolRequest({
       toolKey: body.tool,
       params: body.params,
-      state: spatialRequest.state,
-      spatialWarnings: spatial.getWarnings(),
-      timeoutMs: toolTimeoutMs,
-      maxConcurrentRuns,
-    });
-    const rawResult = execution.result;
-    spatial.addWarnings(execution.spatialWarnings);
-    const finishedAt = new Date();
-    const referenceResponse = buildReferenceResponseState({
-      requestState: body.state,
-      responseState: rawResult.state,
+      rawState: body.state,
       ownerId,
       datasetTtlMs,
     });
-    const result = {
-      ...rawResult,
-      state: referenceResponse.state,
-    };
-    const toolSpec = getHeadlessToolCatalog().find((tool) => tool.key === body.tool);
-    const toolInputLayerIds = new Set(getInputLayerIds(toolSpec, body.params));
-    const readDatasetHandles = resolvedDatasetInputs
-      .filter((entry) => toolInputLayerIds.size === 0 || toolInputLayerIds.has(entry.layerId))
-      .map((entry) => entry.datasetRef)
-      .filter(Boolean);
-
-    res.json({
-      ...result,
-      spatial: spatial.toJSON(),
-      execution: buildExecutionReceipt({
-        toolSpec,
-        params: body.params,
-        requestState: spatialRequest.state,
-        result: rawResult,
-        startedAt,
-        finishedAt,
-        datasetHandles: {
-          read: [...new Set(readDatasetHandles)],
-          produced: referenceResponse.producedOutputs,
-          expired: [],
-        },
-      }),
-    });
+    res.json(responsePayload);
   } catch (error) {
+    if (error.payload) {
+      return res.status(error.statusCode || 500).json(error.payload);
+    }
     const statusCode = error.statusCode || 500;
     res.status(statusCode).json({
       ok: false,
@@ -965,6 +997,150 @@ app.post('/api/run', async (req, res) => {
       ...(error.code ? { code: error.code } : {}),
       ...(error.limit !== undefined ? { limit: error.limit } : {}),
       ...(error.details ? { details: error.details } : {}),
+    });
+  }
+});
+
+app.get('/api/expressions/run', (_req, res) => {
+  const limits = getWorkloadLimits();
+  res.json({
+    ok: true,
+    method: 'POST',
+    schema: 'swb.spatial-expression.v1',
+    limits: {
+      maxSteps: limits.maxExpressionSteps,
+      maxBytes: limits.maxExpressionBytes,
+      maxLayers: limits.maxLayers,
+      maxFeatures: limits.maxFeatures,
+      maxVertices: limits.maxVertices,
+      toolTimeoutMs: limits.toolTimeoutMs,
+    },
+    requestShape: {
+      schema: 'swb.spatial-expression.v1',
+      version: 1,
+      state: {
+        layers: [
+          { id: 'source-layer', datasetRef: 'dataset://abc123' },
+        ],
+      },
+      steps: [
+        {
+          id: 'step_1',
+          tool: 'BufferTool',
+          params: { 'Input Layer': 'source-layer', Distance: 0.5, Units: 'kilometers' },
+        },
+        {
+          id: 'step_2',
+          tool: 'ExportTool',
+          params: { Layer: { $ref: 'step_1.state.added[0].id' }, Format: 'GeoJSON' },
+        },
+      ],
+    },
+  });
+});
+
+app.post('/api/expressions/run', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const limits = getWorkloadLimits();
+    const ownerId = getDatasetOwnerId(req);
+    const datasetTtlMs = getDatasetTtlMs(body.datasetTtlMs);
+    if (body.datasetTtlMs !== undefined && datasetTtlMs === null) {
+      return res.status(400).json({
+        ok: false,
+        error: 'datasetTtlMs must be a positive number.',
+      });
+    }
+
+    const expression = (body.expression && typeof body.expression === 'object' && !Array.isArray(body.expression))
+      ? body.expression
+      : {
+          ...(body.schema ? { schema: body.schema } : {}),
+          version: body.version,
+          state: body.state,
+          steps: body.steps,
+        };
+
+    try {
+      validateExpression(expression, {
+        maxSteps: limits.maxExpressionSteps,
+        maxBytes: limits.maxExpressionBytes,
+      });
+    } catch (error) {
+      return res.status(400).json({
+        ok: false,
+        error: error.message || 'Invalid spatial expression.',
+        code: error.code || 'INVALID_EXPRESSION',
+      });
+    }
+
+    const startedAt = new Date();
+    let stepFailureError = null;
+    const expressionResult = await runExpression(
+      expression,
+      async ({ tool, params, state }) => {
+        try {
+          return await executeGuardedToolRequest({
+            toolKey: tool,
+            params,
+            rawState: state,
+            ownerId,
+            datasetTtlMs,
+            limits,
+          });
+        } catch (error) {
+          stepFailureError = error;
+          const payload = error.payload || {
+            ok: false,
+            error: error.message || 'Failed to run tool',
+            ...(error.code ? { code: error.code } : {}),
+            ...(error.limit !== undefined ? { limit: error.limit } : {}),
+            ...(error.details ? { details: error.details } : {}),
+          };
+          return {
+            ...payload,
+            ok: false,
+            state,
+          };
+        }
+      },
+      {
+        maxSteps: limits.maxExpressionSteps,
+        maxBytes: limits.maxExpressionBytes,
+      },
+    );
+    const finishedAt = new Date();
+
+    const responseBody = {
+      ok: expressionResult.ok,
+      schema: expression.schema || 'swb.spatial-expression.v1',
+      version: expressionResult.version,
+      steps: expressionResult.steps,
+      receipts: expressionResult.receipts,
+      state: expressionResult.state,
+      ...(expressionResult.failedStep ? { failedStep: expressionResult.failedStep } : {}),
+      ...(stepFailureError ? {
+        error: stepFailureError.payload?.error || stepFailureError.message,
+        ...(stepFailureError.code ? { code: stepFailureError.code } : {}),
+        ...(stepFailureError.limit !== undefined ? { limit: stepFailureError.limit } : {}),
+      } : {}),
+      execution: {
+        startedAt: startedAt.toISOString(),
+        finishedAt: finishedAt.toISOString(),
+        durationMs: finishedAt.getTime() - startedAt.getTime(),
+        stepCount: expressionResult.steps.length,
+      },
+    };
+
+    const statusCode = stepFailureError ? (stepFailureError.statusCode || 500) : 200;
+    return res.status(statusCode).json(responseBody);
+  } catch (error) {
+    const statusCode = error.code === 'INVALID_EXPRESSION' ? 400 : (error.statusCode || 500);
+    return res.status(statusCode).json({
+      ok: false,
+      error: error.message || 'Failed to run spatial expression.',
+      ...(error.code ? { code: error.code } : {}),
+      ...(error.reference ? { reference: error.reference } : {}),
     });
   }
 });

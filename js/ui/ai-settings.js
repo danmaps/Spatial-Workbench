@@ -34,6 +34,9 @@ const BASEMAP_OPTIONS = Object.freeze([
   { id: 'dark_all', label: 'CARTO Dark Matter' },
   { id: 'light_all', label: 'CARTO Positron Light' },
   { id: 'osm', label: 'OpenStreetMap Standard' },
+  { id: 'openfreemap_liberty', label: 'OpenFreeMap Liberty (Vector, Key-Free)' },
+  { id: 'openfreemap_positron', label: 'OpenFreeMap Positron (Vector, Key-Free)' },
+  { id: 'openfreemap_bright', label: 'OpenFreeMap Bright (Vector, Key-Free)' },
 ]);
 
 function getVal(key) {
@@ -549,6 +552,8 @@ if (typeof module !== 'undefined' && module.exports) {
     clearWorkspacePreferences,
     fetchProviderConfig,
     getProviderModels,
+    getSavedModel,
+    getSavedProvider,
     getWorkspacePreferences,
     renderAISettings,
     renderModelControl,

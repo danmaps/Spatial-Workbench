@@ -11,6 +11,7 @@ const { EraseTool } = require('./tools/EraseTool');
 const { CompareTool } = require('./tools/CompareTool');
 const { SpatialJoinTool } = require('./tools/SpatialJoinTool');
 const { DissolveTool } = require('./tools/DissolveTool');
+const { VoronoiTool } = require('./tools/VoronoiTool');
 const { ensureFeatureId } = require('./spatial');
 const { validateExecutionSpec } = require('./runtime/executionSpec');
 const { normalizeToolResult } = require('./runtime/toolResult');
@@ -257,6 +258,7 @@ const HEADLESS_TOOLS = {
   CompareTool,
   SpatialJoinTool,
   DissolveTool,
+  VoronoiTool,
 };
 
 const FEATURE_COLLECTION_TOOLS = {

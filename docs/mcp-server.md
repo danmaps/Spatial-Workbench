@@ -12,6 +12,7 @@ The design is intentionally thin:
 - MCP `get_runtime_info` wraps `GET /api/state`
 - MCP `inspect_state` summarizes caller-owned serialized state without mutating it
 - MCP `run_tool` wraps `POST /api/run`
+- MCP `run_spatial_expression` wraps `POST /api/expressions/run`
 - returned `state` stays opaque and serializable
 - returned `execution` stays the agent-readable audit trail
 
@@ -84,6 +85,13 @@ model. Agents can use this to understand the execution boundary before a run.
 Accepts a serialized `state` and returns it unchanged with a compact summary of
 layers, per-layer feature counts, and selected feature ids. It does not create a
 server-side session, persist data, or reinterpret the state's geometry.
+
+### `run_spatial_expression`
+
+Wraps `POST /api/expressions/run` to execute a multi-step `swb.spatial-expression.v1`
+pipeline in a single MCP tool call. Accepts either a nested `expression` object or
+top-level `version`, `state`, and `steps` (plus optional `datasetTtlMs`), and returns
+per-step `steps`, `receipts`, final `state`, and `execution` metadata.
 
 ## Current Scope
 

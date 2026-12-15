@@ -1,12 +1,13 @@
 const MAP_INTERACTION_MODES = Object.freeze({
   SELECT: 'select',
   INSPECT: 'inspect',
+  MEASURE: 'measure',
 });
 
 function normalizeMapInteractionMode(mode) {
-  return mode === MAP_INTERACTION_MODES.INSPECT
-    ? MAP_INTERACTION_MODES.INSPECT
-    : MAP_INTERACTION_MODES.SELECT;
+  if (mode === MAP_INTERACTION_MODES.INSPECT) return MAP_INTERACTION_MODES.INSPECT;
+  if (mode === MAP_INTERACTION_MODES.MEASURE) return MAP_INTERACTION_MODES.MEASURE;
+  return MAP_INTERACTION_MODES.SELECT;
 }
 
 function shouldOpenPopupForMapInteractionMode(mode) {
@@ -17,9 +18,14 @@ function shouldSelectForMapInteractionMode(mode) {
   return normalizeMapInteractionMode(mode) === MAP_INTERACTION_MODES.SELECT;
 }
 
+function shouldMeasureForMapInteractionMode(mode) {
+  return normalizeMapInteractionMode(mode) === MAP_INTERACTION_MODES.MEASURE;
+}
+
 module.exports = {
   MAP_INTERACTION_MODES,
   normalizeMapInteractionMode,
   shouldOpenPopupForMapInteractionMode,
   shouldSelectForMapInteractionMode,
+  shouldMeasureForMapInteractionMode,
 };

@@ -1276,7 +1276,14 @@ app.get('/api/providers', async (_req, res) => {
 });
 
 app.post('/api/ai_geojson', aiLimiter, async (req, res) => {
-  const { prompt, provider: requestedProvider, model: requestedModel } = req.body;
+  const { prompt, provider: requestedProvider, model: requestedModel } = req.body || {};
+
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    return res.status(400).json({ error: 'prompt is required.' });
+  }
+  if (requestedModel !== undefined && (typeof requestedModel !== 'string' || !requestedModel.trim())) {
+    return res.status(400).json({ error: 'model must be a non-empty string.' });
+  }
 
   // Resolve provider
   const providerId = requestedProvider || DEFAULT_PROVIDER;

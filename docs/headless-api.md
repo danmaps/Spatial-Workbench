@@ -22,7 +22,11 @@ returned `state` into the next request.
 The AI-specific routes are separate from spatial tool execution:
 
 - `POST /api/ai_structured` returns provider-generated structured JSON.
-- `POST /api/ai_geojson` returns provider-generated GeoJSON.
+- `POST /api/ai_geojson` returns provider-generated GeoJSON. It requires a JSON
+  body with a non-empty string `prompt`. The optional `model` must be a
+  non-empty string when supplied; omitting it uses the provider's default.
+  Invalid prompts or models return HTTP 400 with a JSON `error` and do not
+  call the AI provider.
 - `GET /api/providers` reports configured provider/model metadata.
 
 AI provider normalization, retries, timeouts, and privacy-safe usage telemetry

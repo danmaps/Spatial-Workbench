@@ -15,6 +15,11 @@ const turf = require('@turf/turf');
 global.turf = turf;
 global.L = { Polygon: function Polygon() {} };
 
+// server.js captures fetch when it loads. Bind a stub so these HTTP tests
+// can detect any upstream request without ever calling a live AI provider.
+const providerFetch = jest.fn();
+const originalFetch = global.fetch;
+global.fetch = providerFetch;
 const {
   app,
   DEFAULT_MAX_REQUEST_BYTES,
@@ -26,6 +31,8 @@ const {
   DEFAULT_MAX_RANDOM_POINTS,
   DEFAULT_MAX_BUFFER_DISTANCE,
 } = require('./server');
+global.fetch = originalFetch;
+const { AI_PROVIDERS } = require('./js/ai-providers');
 const { getActiveWorkerCount } = require('./js/runtime/workerExecutor');
 
 // ---------------------------------------------------------------------------
@@ -993,5 +1000,105 @@ describe('API workload guardrails', () => {
     } finally {
       delete process.env.MAX_VERTICES;
     }
+  });
+});
+
+describe('AI GeoJSON request validation', () => {
+  let server;
+  let baseUrl;
+  const geojson = { type: 'FeatureCollection', features: [] };
+  const headers = { Authorization: 'Bearer test-key' };
+
+  beforeAll(async () => {
+    server = app.listen(0);
+    await new Promise((resolve) => server.once('listening', resolve));
+    baseUrl = `http://127.0.0.1:${server.address().port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+  });
+
+  beforeEach(() => {
+    providerFetch.mockReset();
+    providerFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify(geojson) } }],
+      }),
+    });
+  });
+
+  test.each([
+    ['no body', undefined],
+    ['empty object', {}],
+    ['missing prompt', { provider: 'openai' }],
+    ['empty prompt', { prompt: '', provider: 'openai' }],
+    ['whitespace-only prompt', { prompt: '  \t\n', provider: 'openai' }],
+    ['non-string prompt', { prompt: 123, provider: 'openai' }],
+    ['null prompt', { prompt: null, provider: 'openai' }],
+    ['array prompt', { prompt: ['a point'], provider: 'openai' }],
+  ])('rejects %s before calling the provider', async (_label, body) => {
+    const response = await requestJson(baseUrl, '/api/ai_geojson', {
+      method: 'POST',
+      body,
+      headers,
+    });
+
+    expect(response.status).toBe(400);
+    expect(response.headers['content-type']).toMatch(/^application\/json/);
+    expect(response.json()).toEqual({ error: 'prompt is required.' });
+    expect(providerFetch).not.toHaveBeenCalled();
+  });
+
+  test('rejects a non-JSON body before calling the provider', async () => {
+    const response = await requestJson(baseUrl, '/api/ai_geojson', {
+      method: 'POST',
+      body: { prompt: 'a point', provider: 'openai' },
+      headers: { ...headers, 'Content-Type': 'text/plain' },
+    });
+
+    expect(response.status).toBe(400);
+    expect(response.headers['content-type']).toMatch(/^application\/json/);
+    expect(response.json()).toEqual({ error: 'prompt is required.' });
+    expect(providerFetch).not.toHaveBeenCalled();
+  });
+
+  test.each([123, null, '', '  \t', false, {}])(
+    'rejects invalid model %p before calling the provider',
+    async (model) => {
+      const response = await requestJson(baseUrl, '/api/ai_geojson', {
+        body: { prompt: 'a point', provider: 'openai', model },
+        headers,
+      });
+
+      expect(response.status).toBe(400);
+      expect(response.headers['content-type']).toMatch(/^application\/json/);
+      expect(response.json()).toEqual({ error: 'model must be a non-empty string.' });
+      expect(providerFetch).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each([
+    ['omitted model', {}, AI_PROVIDERS.openai.defaultModel],
+    ['explicit model', { model: 'gpt-4o-mini' }, 'gpt-4o-mini'],
+  ])('accepts a valid prompt with %s', async (_label, options, expectedModel) => {
+    const prompt = 'Return a point.';
+    const response = await requestJson(baseUrl, '/api/ai_geojson', {
+      body: { prompt, provider: 'openai', ...options },
+      headers,
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.json()).toEqual(geojson);
+    expect(providerFetch).toHaveBeenCalledTimes(1);
+    const [endpoint, request] = providerFetch.mock.calls[0];
+    expect(endpoint).toBe(AI_PROVIDERS.openai.endpoint);
+    expect(JSON.parse(request.body)).toMatchObject({
+      model: expectedModel,
+      messages: expect.arrayContaining([{ role: 'user', content: prompt }]),
+    });
   });
 });

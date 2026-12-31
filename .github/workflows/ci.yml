@@ -21,12 +21,7 @@ jobs:
           cache: npm
 
       - name: Validate lockfile registry URLs
-        run: |
-          if grep -E '"resolved"\s*:\s*"https?://(?!registry\.npmjs\.org)' package-lock.json; then
-            echo "ERROR: package-lock.json contains non-npmjs.org registry URLs. Remove private or inaccessible registry entries before merging."
-            exit 1
-          fi
-          echo "Lockfile registry URLs OK."
+        run: node scripts/check-lockfile-registry.js
 
       - name: Verify patched runtime
         run: npm run check:runtime

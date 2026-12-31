@@ -21,7 +21,16 @@ returned `state` into the next request.
 
 The AI-specific routes are separate from spatial tool execution:
 
-- `POST /api/ai_structured` returns provider-generated structured JSON.
+- `POST /api/ai_structured` returns provider-generated structured JSON. It
+  requires a JSON body with non-empty strings `systemPrompt` and `userPrompt`.
+  Optional fields are `provider` (defaults to the configured default provider),
+  `model` (must be a non-empty string when supplied; omitting it uses the
+  selected provider's default), `temperature` (number from `0` to `2`, default
+  `0.2`), and `maxTokens` (integer from `1` to `4096`, default `1200`). Invalid
+  payloads return HTTP 400 with `{ ok: false, error }` without calling the AI
+  provider; upstream provider or JSON-parsing failures return JSON with
+  `ok: false` (passing through 4xx provider statuses and returning 502
+  otherwise).
 - `POST /api/ai_geojson` returns provider-generated GeoJSON. It requires a JSON
   body with a non-empty string `prompt`. The optional `model` must be a
   non-empty string when supplied; omitting it uses the provider's default.

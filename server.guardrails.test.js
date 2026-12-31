@@ -72,6 +72,23 @@ function requestJson(baseUrl, path, options = {}) {
   });
 }
 
+function requestGet(baseUrl, path) {
+  const url = new URL(path, baseUrl);
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method: 'GET' }, (res) => {
+      res.resume();
+      res.on('end', () => {
+        resolve({
+          status: res.statusCode,
+          headers: res.headers,
+        });
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 function requestRaw(baseUrl, path, rawBody) {
   const url = new URL(path, baseUrl);
   return new Promise((resolve, reject) => {
@@ -1309,5 +1326,60 @@ describe('AI structured endpoint', () => {
     expect(consoleInfoSpy).toHaveBeenCalledWith(
       expect.stringContaining('"errorCategory":"authentication"'),
     );
+  });
+});
+
+describe('static file allowlist', () => {
+  let server;
+  let baseUrl;
+
+  beforeAll(async () => {
+    server = app.listen(0);
+    await new Promise((resolve) => server.once('listening', resolve));
+    const { port } = server.address();
+    baseUrl = `http://127.0.0.1:${port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+  });
+
+  test.each([
+    '/node_modules/express/package.json',
+    '/server.headless.test.js',
+    '/server.guardrails.test.js',
+    '/server.test.js',
+    '/mcp-server.test.js',
+    '/node-runtime.test.js',
+    '/test/fixtures/headless-api/README.md',
+    '/server.js',
+    '/package.json',
+    '/package-lock.json',
+    '/AGENTS.md',
+    '/webpack.config.js',
+    '/jest.setup.js',
+  ])('GET %s returns 404', async (blockedPath) => {
+    const response = await requestGet(baseUrl, blockedPath);
+    expect(response.status).toBe(404);
+  });
+
+  test.each([
+    '/public/dist/bundle.js',
+    '/public/css/main.css',
+    '/public/js/mobile.js',
+    '/js/app.js',
+    '/tool-docs/index.html',
+    '/tool-docs/tool-docs.css',
+    '/docs/assets/geometry-comparison-workflow.svg',
+    '/',
+    '/workbench-gis',
+    '/index.html',
+    '/headless-demo',
+    '/agent-ui-demo',
+  ])('GET %s returns 200', async (allowedPath) => {
+    const response = await requestGet(baseUrl, allowedPath);
+    expect(response.status).toBe(200);
   });
 });

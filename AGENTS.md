@@ -57,7 +57,7 @@ systemctl --user restart spatial-workbench.service && systemctl --user is-active
   - Use `state.getLayerSymbology()`, `state.setLayerSymbology()`, `state.resetLayerSymbology()`, and `state.getLayerSymbologyDomain()` for `swb.style.v1` styling (see `docs/layer-symbology.md`).
   - `ExportTool` persists `symbology` in GeoJSON exports and `AddDataTool` / `state.applyResult()` restores it on import.
 - **Static & directory routes (`server.js`):**
-  - `express.static(__dirname, { index: false })` is intentionally used so root `/` serves `landing.html` rather than `index.html`. Any directory URL (e.g. `/workbench-gis/`, `/agent-ui-demo/`, `/tool-docs/`) must have an explicit Express route.
+  - Static serving is allowlisted to `/public`, `/js`, `/tool-docs`, `/docs/assets`, and the HTML shells (`landing.html`, `index.html`, `headless-demo.html`, `agent-ui-demo.html`). Root `/` is an explicit route that serves `landing.html` rather than `index.html`. Any directory URL (e.g. `/workbench-gis/`, `/agent-ui-demo/`, `/tool-docs/`) must have an explicit Express route.
 - **Hosted workload guardrails (`server.js`):**
   - `POST /api/run` executes inside worker threads with bounded feature/vertex/layer counts, timeouts, and parameter limits (e.g. `DEFAULT_MAX_BUFFER_DISTANCE = 500`). See `docs/hosted-workload-envelope.md`.
 - **Agent UI components (`js/components/`):**

@@ -522,24 +522,31 @@ app.get('/api/agent-ui/catalog', (_req, res) => {
   });
 });
 
-// Block backend source files, scripts, and hidden files from static serving
+// Serve only the front-end directories and HTML shells the UI actually loads.
+const STATIC_HTML_SHELLS = new Set([
+  '/landing.html',
+  '/index.html',
+  '/headless-demo.html',
+  '/agent-ui-demo.html',
+]);
+const staticFileOptions = { index: false, dotfiles: 'deny' };
+
 app.use((req, res, next) => {
   const reqPath = (req.path || '').toLowerCase();
-  if (
-    reqPath === '/server.js' ||
-    reqPath === '/package.json' ||
-    reqPath === '/package-lock.json' ||
-    reqPath.startsWith('/scripts/') ||
-    reqPath.startsWith('/tests/') ||
-    reqPath.startsWith('/.')
-  ) {
+  if (reqPath.startsWith('/.') || reqPath.endsWith('.test.js')) {
     return res.status(404).end();
   }
   return next();
 });
 
-// Serve the project root so the HTML shells and /public assets are both reachable.
-app.use(express.static(__dirname, { index: false }));
+app.get([...STATIC_HTML_SHELLS], (req, res) => {
+  res.sendFile(req.path.slice(1), { root: __dirname });
+});
+
+app.use('/public', express.static(path.join(__dirname, 'public'), staticFileOptions));
+app.use('/js', express.static(path.join(__dirname, 'js'), staticFileOptions));
+app.use('/tool-docs', express.static(path.join(__dirname, 'tool-docs'), staticFileOptions));
+app.use('/docs/assets', express.static(path.join(__dirname, 'docs', 'assets'), staticFileOptions));
 
 const toolSpecs = require('./js/tools/specs.json');
 

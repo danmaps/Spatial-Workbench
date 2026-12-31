@@ -1102,3 +1102,212 @@ describe('AI GeoJSON request validation', () => {
     });
   });
 });
+
+describe('AI structured endpoint', () => {
+  let server;
+  let baseUrl;
+  let savedMaxRetries;
+  let consoleErrorSpy;
+  let consoleInfoSpy;
+  const headers = { Authorization: 'Bearer test-key' };
+  const baseBody = {
+    systemPrompt: 'Return valid JSON.',
+    userPrompt: 'Summarize these features.',
+  };
+
+  beforeAll(async () => {
+    jest.resetModules();
+    global.turf = require('@turf/turf');
+    global.L = { Polygon: function Polygon() {} };
+    const prevFetch = global.fetch;
+    global.fetch = providerFetch;
+    const { app: structuredApp } = require('./server');
+    global.fetch = prevFetch;
+
+    server = structuredApp.listen(0);
+    await new Promise((resolve) => server.once('listening', resolve));
+    baseUrl = `http://127.0.0.1:${server.address().port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+  });
+
+  beforeEach(() => {
+    savedMaxRetries = process.env.AI_MAX_RETRIES;
+    process.env.AI_MAX_RETRIES = '0';
+    providerFetch.mockReset();
+    providerFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({ result: 'ok' }) } }],
+      }),
+    });
+    consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    consoleInfoSpy = jest.spyOn(console, 'info').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    consoleErrorSpy.mockRestore();
+    consoleInfoSpy.mockRestore();
+    if (savedMaxRetries === undefined) delete process.env.AI_MAX_RETRIES;
+    else process.env.AI_MAX_RETRIES = savedMaxRetries;
+  });
+
+  test('omitted model with provider openrouter sends AI_PROVIDERS.openrouter.defaultModel upstream', async () => {
+    const response = await requestJson(baseUrl, '/api/ai_structured', {
+      body: { ...baseBody, provider: 'openrouter' },
+      headers,
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.json()).toEqual({ result: 'ok' });
+    expect(providerFetch).toHaveBeenCalledTimes(1);
+    const [endpoint, request] = providerFetch.mock.calls[0];
+    expect(endpoint).toBe(AI_PROVIDERS.openrouter.endpoint);
+    expect(JSON.parse(request.body)).toMatchObject({
+      model: AI_PROVIDERS.openrouter.defaultModel,
+    });
+  });
+
+  test('omitted model with provider ollama sends AI_PROVIDERS.ollama.defaultModel upstream without requiring an API key', async () => {
+    const response = await requestJson(baseUrl, '/api/ai_structured', {
+      body: { ...baseBody, provider: 'ollama' },
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.json()).toEqual({ result: 'ok' });
+    expect(providerFetch).toHaveBeenCalledTimes(1);
+    const [endpoint, request] = providerFetch.mock.calls[0];
+    expect(endpoint).toBe(AI_PROVIDERS.ollama.endpoint);
+    expect(JSON.parse(request.body)).toMatchObject({
+      model: AI_PROVIDERS.ollama.defaultModel,
+    });
+  });
+
+  test('explicit model is forwarded upstream instead of the provider default', async () => {
+    const response = await requestJson(baseUrl, '/api/ai_structured', {
+      body: { ...baseBody, provider: 'openrouter', model: 'anthropic/claude-3.5-sonnet' },
+      headers,
+    });
+
+    expect(response.status).toBe(200);
+    expect(providerFetch).toHaveBeenCalledTimes(1);
+    const [, request] = providerFetch.mock.calls[0];
+    expect(JSON.parse(request.body)).toMatchObject({
+      model: 'anthropic/claude-3.5-sonnet',
+    });
+  });
+
+  test.each([123, null, '', '  \t', false, {}])(
+    'rejects invalid model %p before calling the provider',
+    async (model) => {
+      const response = await requestJson(baseUrl, '/api/ai_structured', {
+        body: { ...baseBody, provider: 'openrouter', model },
+        headers,
+      });
+
+      expect(response.status).toBe(400);
+      expect(response.headers['content-type']).toMatch(/^application\/json/);
+      expect(response.json()).toEqual({ ok: false, error: 'model must be a non-empty string.' });
+      expect(providerFetch).not.toHaveBeenCalled();
+    },
+  );
+
+  test('returns 502 JSON with ok: false and records telemetry when the provider rejects', async () => {
+    providerFetch.mockRejectedValue(new Error('network down'));
+
+    const response = await requestJson(baseUrl, '/api/ai_structured', {
+      body: { ...baseBody, provider: 'openrouter' },
+      headers,
+    });
+
+    expect(response.status).toBe(502);
+    expect(response.headers['content-type']).toMatch(/^application\/json/);
+    expect(response.json()).toMatchObject({
+      ok: false,
+      category: 'network',
+      provider: AI_PROVIDERS.openrouter.name,
+      model: AI_PROVIDERS.openrouter.defaultModel,
+    });
+    expect(consoleInfoSpy).toHaveBeenCalledWith(
+      expect.stringContaining('"success":false'),
+    );
+    expect(consoleInfoSpy).toHaveBeenCalledWith(
+      expect.stringContaining(`"model":"${AI_PROVIDERS.openrouter.defaultModel}"`),
+    );
+  });
+
+  test('returns 502 JSON with ok: false when the provider returns a 5xx response', async () => {
+    providerFetch.mockResolvedValue({
+      ok: false,
+      status: 503,
+      text: async () => 'upstream unavailable',
+    });
+
+    const response = await requestJson(baseUrl, '/api/ai_structured', {
+      body: { ...baseBody, provider: 'openrouter' },
+      headers,
+    });
+
+    expect(response.status).toBe(502);
+    expect(response.headers['content-type']).toMatch(/^application\/json/);
+    expect(response.json()).toMatchObject({
+      ok: false,
+      category: 'transient',
+      provider: AI_PROVIDERS.openrouter.name,
+      model: AI_PROVIDERS.openrouter.defaultModel,
+    });
+  });
+
+  test('returns 502 JSON error rather than 500 HTML when the provider returns non-JSON content', async () => {
+    providerFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: 'This is plain text, not JSON.' } }],
+      }),
+    });
+
+    const response = await requestJson(baseUrl, '/api/ai_structured', {
+      body: { ...baseBody, provider: 'openrouter' },
+      headers,
+    });
+
+    expect(response.status).toBe(502);
+    expect(response.headers['content-type']).toMatch(/^application\/json/);
+    expect(response.json()).toEqual({
+      ok: false,
+      error: 'Model response did not contain valid JSON',
+    });
+    expect(consoleInfoSpy).toHaveBeenCalledWith(
+      expect.stringContaining('"success":false'),
+    );
+  });
+
+  test('passes through a 4xx status from the provider as JSON with ok: false', async () => {
+    providerFetch.mockResolvedValue({
+      ok: false,
+      status: 401,
+      text: async () => 'invalid api key',
+    });
+
+    const response = await requestJson(baseUrl, '/api/ai_structured', {
+      body: { ...baseBody, provider: 'openrouter' },
+      headers,
+    });
+
+    expect(response.status).toBe(401);
+    expect(response.headers['content-type']).toMatch(/^application\/json/);
+    expect(response.json()).toMatchObject({
+      ok: false,
+      category: 'authentication',
+      provider: AI_PROVIDERS.openrouter.name,
+      model: AI_PROVIDERS.openrouter.defaultModel,
+    });
+    expect(consoleInfoSpy).toHaveBeenCalledWith(
+      expect.stringContaining('"errorCategory":"authentication"'),
+    );
+  });
+});

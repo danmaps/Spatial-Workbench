@@ -1153,66 +1153,68 @@ const aiLimiter = rateLimit({
 });
 
 app.post('/api/ai_structured', aiLimiter, async (req, res) => {
+  const {
+    systemPrompt,
+    userPrompt,
+    model: requestedModel,
+    provider: requestedProvider,
+    temperature = 0.2,
+    maxTokens = 1200,
+  } = req.body || {};
+
+  if (typeof systemPrompt !== 'string' || !systemPrompt.trim()) {
+    return res.status(400).json({ ok: false, error: 'systemPrompt is required.' });
+  }
+  if (typeof userPrompt !== 'string' || !userPrompt.trim()) {
+    return res.status(400).json({ ok: false, error: 'userPrompt is required.' });
+  }
+  if (requestedModel !== undefined && (typeof requestedModel !== 'string' || !requestedModel.trim())) {
+    return res.status(400).json({ ok: false, error: 'model must be a non-empty string.' });
+  }
+
+  const parsedTemperature = Number(temperature);
+  if (!Number.isFinite(parsedTemperature) || parsedTemperature < 0 || parsedTemperature > 2) {
+    return res.status(400).json({ ok: false, error: 'temperature must be a number between 0 and 2.' });
+  }
+
+  const parsedMaxTokens = Number(maxTokens);
+  const isInteger = Number.isFinite(parsedMaxTokens) && Math.floor(parsedMaxTokens) === parsedMaxTokens;
+  if (!isInteger || parsedMaxTokens < 1 || parsedMaxTokens > MAX_AI_TOKENS) {
+    return res.status(400).json({ ok: false, error: `maxTokens must be an integer between 1 and ${MAX_AI_TOKENS}.` });
+  }
+
+  const providerId = requestedProvider || DEFAULT_PROVIDER;
+  const provider = AI_PROVIDERS[providerId];
+  if (!provider) {
+    return res.status(400).json({ ok: false, error: `Unknown provider: ${providerId}` });
+  }
+
+  const authHeader = req.get('Authorization');
+  const userKey = authHeader ? authHeader.replace('Bearer ', '').trim() : null;
+  const apiKey = getProviderApiKey(providerId, userKey);
+
+  if (provider.requiresKey && !apiKey) {
+    return res.status(400).json({ ok: false, error: `No API key provided for ${provider.name}.` });
+  }
+
+  let endpoint = provider.endpoint;
+  if (providerId === 'ollama') {
+    endpoint = `${normalizeOllamaUrl(getConfiguredOllamaUrl())}/v1/chat/completions`;
+  }
+
+  const resolvedModel = requestedModel ? requestedModel.trim() : provider.defaultModel;
+
+  const headers = { 'Content-Type': 'application/json' };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const startedAt = Date.now();
+
   try {
-    const {
-      systemPrompt,
-      userPrompt,
-      model = 'gpt-4o',
-      provider: requestedProvider,
-      temperature = 0.2,
-      maxTokens = 1200,
-    } = req.body || {};
-
-    if (typeof systemPrompt !== 'string' || !systemPrompt.trim()) {
-      return res.status(400).json({ ok: false, error: 'systemPrompt is required.' });
-    }
-    if (typeof userPrompt !== 'string' || !userPrompt.trim()) {
-      return res.status(400).json({ ok: false, error: 'userPrompt is required.' });
-    }
-    if (typeof model !== 'string' || !model.trim()) {
-      return res.status(400).json({ ok: false, error: 'model must be a non-empty string.' });
-    }
-
-    const parsedTemperature = Number(temperature);
-    if (!Number.isFinite(parsedTemperature) || parsedTemperature < 0 || parsedTemperature > 2) {
-      return res.status(400).json({ ok: false, error: 'temperature must be a number between 0 and 2.' });
-    }
-
-    const parsedMaxTokens = Number(maxTokens);
-    const isInteger = Number.isFinite(parsedMaxTokens) && Math.floor(parsedMaxTokens) === parsedMaxTokens;
-    if (!isInteger || parsedMaxTokens < 1 || parsedMaxTokens > MAX_AI_TOKENS) {
-      return res.status(400).json({ ok: false, error: `maxTokens must be an integer between 1 and ${MAX_AI_TOKENS}.` });
-    }
-
-    const providerId = requestedProvider || DEFAULT_PROVIDER;
-    const provider = AI_PROVIDERS[providerId];
-    if (!provider) {
-      return res.status(400).json({ ok: false, error: `Unknown provider: ${providerId}` });
-    }
-
-    const authHeader = req.get('Authorization');
-    const userKey = authHeader ? authHeader.replace('Bearer ', '').trim() : null;
-    const apiKey = getProviderApiKey(providerId, userKey);
-
-    if (provider.requiresKey && !apiKey) {
-      return res.status(400).json({ ok: false, error: `No API key provided for ${provider.name}.` });
-    }
-
-    let endpoint = provider.endpoint;
-    if (providerId === 'ollama') {
-      endpoint = `${normalizeOllamaUrl(getConfiguredOllamaUrl())}/v1/chat/completions`;
-    }
-
-    const headers = { 'Content-Type': 'application/json' };
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-    const startedAt = Date.now();
-
     const normalized = await requestProviderResponse({
       fetchImpl: fetch,
       endpoint,
       headers,
       body: {
-        model: model || provider.defaultModel,
+        model: resolvedModel,
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
@@ -1225,22 +1227,27 @@ app.post('/api/ai_structured', aiLimiter, async (req, res) => {
           : {}),
       },
       provider: provider.name,
-      model: model || provider.defaultModel,
+      model: resolvedModel,
       ...getAiRequestOptions(),
     });
     const parsed = parseModelJson(normalized.content);
-    recordProviderUsage({ normalized, provider: provider.name, model: model || provider.defaultModel, startedAt });
+    recordProviderUsage({ normalized, provider: provider.name, model: resolvedModel, startedAt });
     return res.status(200).json(parsed);
   } catch (error) {
     console.error('Error fetching structured AI data:', error);
-    recordProviderUsage({ error, provider: provider.name, model: model || provider.defaultModel, startedAt });
+    recordProviderUsage({
+      error,
+      provider: provider?.name,
+      model: resolvedModel || provider?.defaultModel,
+      startedAt,
+    });
     const statusCode = error instanceof ProviderRequestError && error.status >= 400 && error.status < 500 ? error.status : 502;
     return res.status(statusCode).json({
       ok: false,
-      error: error.message || 'Failed to connect to AI provider',
-      ...(error.category ? { category: error.category } : {}),
-      ...(error.provider ? { provider: error.provider } : {}),
-      ...(error.model ? { model: error.model } : {}),
+      error: error?.message || 'Failed to connect to AI provider',
+      ...(error?.category ? { category: error.category } : {}),
+      ...(error?.provider ? { provider: error.provider } : {}),
+      ...(error?.model ? { model: error.model } : {}),
     });
   }
 });
